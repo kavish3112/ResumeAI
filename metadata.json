@@ -1,6 +1,6 @@
 {
   "name": "ResumeAI",
-  "description": "AI Resume Analyzer & Career Coach providing resume scoring, skill strengths/weaknesses comparison, actionable improvements, company match recommendations, and salary estimation.",
+  "description": "AI Resume Analyzer & Career Assistant: Resume scoring, AI mock video interviews, learning course recommendations, and job discovery.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
