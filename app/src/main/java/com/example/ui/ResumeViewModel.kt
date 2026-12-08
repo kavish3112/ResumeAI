@@ -28,7 +28,10 @@ import androidx.browser.customtabs.CustomTabsIntent
 import com.example.data.local.LinkedInTokenStorage
 import com.example.data.local.UserProfileEntity
 import com.example.data.local.UserProfileWithAnalyses
+import com.example.data.model.JobDiscoveryFilterState
+import com.example.data.model.JobDiscoveryUiState
 import com.example.data.model.JobOpportunity
+import com.example.data.repository.JobFilterMatcher
 import com.example.data.model.LearningRoadmapStep
 import com.example.data.model.LinkedInAuthState
 import com.example.data.model.LinkedInImportSelection
@@ -40,10 +43,17 @@ import com.example.data.model.PendingSyncItem
 import com.example.data.model.ResumeAnalysisResult
 import com.example.data.model.ResumeAuthenticityResult
 import com.example.data.model.ResumeVersionItem
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
+import android.graphics.pdf.PdfRenderer
+import com.example.data.model.SalaryEstimateRecord
 import com.example.data.model.SalaryEstimation
+import com.example.data.model.SalaryEstimatorUiState
 import com.example.data.model.SampleResume
 import com.example.data.model.ScheduledInterview
 import com.example.data.model.SmartTipItem
+import com.example.data.model.VideoEvaluationUiState
+import com.example.data.model.VideoInterviewFeedback
 import com.example.data.model.VoiceNote
 import com.example.data.remote.LinkedInAuthService
 import com.example.data.remote.LinkedInCallbackResult
@@ -51,12 +61,14 @@ import com.example.data.repository.ResumeAuthenticityDetector
 import com.example.data.repository.ResumeQualityEngine
 import com.example.data.repository.ResumeRepository
 import com.example.data.repository.RoleResumeAnalyzerEngine
+import com.example.data.service.ResumeTextRecognitionService
 import com.example.util.DailyResumeTipWorker
 import com.example.util.InterviewReminderScheduler
 import com.example.util.OfflineSyncManager
 import com.example.util.PdfExportHelper
 import java.io.File
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,6 +81,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.UUID
@@ -99,13 +112,27 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
     val dynamicSalaryState = MutableStateFlow<SalaryEstimation?>(null)
     val isSalaryLoading = MutableStateFlow(false)
 
-    // Course recommendations based on skill gaps
+    // Course & certification recommendations based on skill gaps
     val recommendedCourses = MutableStateFlow<List<CourseRecommendation>>(emptyList())
     val isCoursesLoading = MutableStateFlow(false)
+    val courseRecommendationSource = MutableStateFlow("Curated Benchmark Catalog")
+    val courseRecommendationError = MutableStateFlow<String?>(null)
+    val savedCourseIds = MutableStateFlow<Set<String>>(emptySet())
+    val completedCourseSkills = MutableStateFlow<Set<String>>(emptySet())
 
-    // Discovered job opportunities
+    // Discovered job opportunities & personalization filters
     val discoveredJobs = MutableStateFlow<List<JobOpportunity>>(emptyList())
     val isJobsLoading = MutableStateFlow(false)
+    val jobDiscoveryUiState = MutableStateFlow<JobDiscoveryUiState>(JobDiscoveryUiState.Idle)
+    val jobDiscoverySourceBadge = MutableStateFlow<String?>(null)
+    val jobDiscoveryError = MutableStateFlow<String?>(null)
+    val jobDiscoveryFilterState = MutableStateFlow(JobDiscoveryFilterState())
+    val filteredDiscoveredJobs: StateFlow<List<JobOpportunity>> = combine(
+        discoveredJobs,
+        jobDiscoveryFilterState
+    ) { jobs, filter ->
+        JobFilterMatcher.filterJobOpportunities(jobs, filter)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Career Advice based on industry trends (initialized immediately so UI is never blank)
     val careerAdviceTips = MutableStateFlow<List<com.example.data.model.CareerAdviceTip>>(
@@ -116,6 +143,10 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
 
     // Saved History stream from Room
     val savedAnalyses: StateFlow<List<ResumeAnalysisResult>> = repository.getAllSavedAnalyses()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Saved Salary Estimate History stream from Room
+    val salaryEstimateHistory: StateFlow<List<SalaryEstimateRecord>> = repository.getAllSalaryEstimates()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Persisted User Profile & Relational Analyses streams from Room (UserProfileDao)
@@ -155,6 +186,7 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
     val salaryEstimatorResult = MutableStateFlow<SalaryEstimation?>(null)
     val salaryEstimatorSourceBadge = MutableStateFlow<String?>(null)
     val isSalaryEstimatorLoading = MutableStateFlow(false)
+    val salaryEstimatorUiState = MutableStateFlow<SalaryEstimatorUiState>(SalaryEstimatorUiState.Idle)
 
     // Standalone Fake vs Real Resume Authenticity Check state
     val authenticityCheckResult = MutableStateFlow<ResumeAuthenticityResult?>(null)
@@ -165,6 +197,12 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
     val isExternalJobsLoading = MutableStateFlow(false)
     val externalJobsError = MutableStateFlow<String?>(null)
     val jobSearchQuery = MutableStateFlow("")
+    val filteredExternalJobs: StateFlow<List<ExternalJobPosting>> = combine(
+        externalJobs,
+        jobDiscoveryFilterState
+    ) { jobs, filter ->
+        JobFilterMatcher.filterExternalJobs(jobs, filter)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // SkillGapAnalysis state (compares user skills vs JobSearch target role)
     val selectedGapJobTitle = MutableStateFlow("Senior Software Engineer")
@@ -281,6 +319,10 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
     val audioEvaluationState = MutableStateFlow<AudioEvaluationUiState>(AudioEvaluationUiState.Idle)
     val audioEvaluationHistory = MutableStateFlow<List<AudioInterviewFeedback>>(emptyList())
 
+    // Front-Camera Video Mock Interview state
+    val videoEvaluationState = MutableStateFlow<VideoEvaluationUiState>(VideoEvaluationUiState.Idle)
+    val videoEvaluationHistory = MutableStateFlow<List<VideoInterviewFeedback>>(emptyList())
+
     init {
         linkedInTokenStorage.loadSession()?.let { restoredSession ->
             linkedInAuthState.value = restoredSession
@@ -292,8 +334,13 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
             triggerManualSync()
         }
         refreshCareerAdvice("Technology")
-        querySalaryEstimator(salaryEstimatorRole.value, salaryEstimatorSkills.value)
         recomputeSkillGaps()
+        recommendedCourses.value = RoleResumeAnalyzerEngine.getRoleMatchedCourses(
+            targetRole = selectedGapJobTitle.value,
+            skillGaps = gapMissingSkills.value,
+            matchedSkills = gapMatchedSkills.value,
+            experienceLevel = experienceLevelInput.value
+        )
         observeRealtimeSmartTips()
     }
 
@@ -333,7 +380,11 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         candidateSkills: List<String> = userSkillSetForGap.value
     ) {
         val searchTerm = query.trim().ifBlank { candidateSkills.firstOrNull() ?: "Software Engineer" }
+        val previousQuery = jobSearchQuery.value.trim()
         jobSearchQuery.value = searchTerm
+        if (!previousQuery.equals(searchTerm, ignoreCase = true)) {
+            externalJobs.value = emptyList()
+        }
         viewModelScope.launch {
             isExternalJobsLoading.value = true
             externalJobsError.value = null
@@ -421,6 +472,14 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
             )
         }
         recomputeSkillGaps()
+        if (discoveredJobs.value.isNotEmpty() || activeDetailTab.value == 6) {
+            loadJobOpportunities(
+                resumeText = resumeInputText.value,
+                targetRole = targetRoleInput.value.ifBlank { selectedGapJobTitle.value },
+                resumeSkills = resolvedCandidateSkills(resumeInputText.value),
+                experienceLevel = resolvedCandidateExperienceLevel()
+            )
+        }
     }
 
     private fun syncRecommendedTargetJobTitles(titles: List<String>) {
@@ -468,8 +527,14 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                     val extractedLoc = RoleResumeAnalyzerEngine.extractLocationFromResume(input, parsed)
                         .ifBlank { userProfile.value?.location.orEmpty() }
                         .ifBlank { salaryEstimatorLocation.value }
+                    if (targetRoleInput.value.isBlank() && parsed.targetRole.isNotBlank()) {
+                        targetRoleInput.value = parsed.targetRole
+                    }
                     salaryEstimatorSkills.value = parsed.technicalSkills
                     salaryEstimatorRole.value = parsed.targetRole
+                    if (parsed.yearsOfExperience.isNotBlank()) {
+                        experienceLevelInput.value = normalizedExp
+                    }
                     salaryEstimatorExperience.value = normalizedExp
                     salaryEstimatorLocation.value = extractedLoc
                     salaryEstimatorJobTitles.value = titles
@@ -483,10 +548,26 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                     )
 
                     // Also sync JobSearch, SkillGapAnalysis & Recommended Skills Target Titles
-                    userSkillSetForGap.value = (parsed.technicalSkills + parsed.softSkills).distinct()
+                    val combinedParsedSkills = (parsed.technicalSkills + parsed.softSkills).distinctBy { it.lowercase() }
+                    userSkillSetForGap.value = combinedParsedSkills
+                    selectedGapJobTitle.value = parsed.targetRole
+                    val benchmark = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+                        targetRoleHint = parsed.targetRole,
+                        resumeText = input,
+                        explicitUserSkills = combinedParsedSkills
+                    )
+                    targetRequiredSkillsForGap.value = benchmark.industryBenchmarks.map { it.skillName }
+                    recomputeSkillGaps()
                     jobSearchQuery.value = parsed.targetRole
                     syncRecommendedTargetJobTitles(listOf(parsed.targetRole) + titles)
-                    searchExternalJobs(parsed.targetRole, parsed.technicalSkills)
+                    searchExternalJobs(parsed.targetRole, combinedParsedSkills)
+                    loadCoursesForGaps(parsed.targetRole, gapMissingSkills.value)
+                    loadJobOpportunities(
+                        resumeText = input,
+                        targetRole = parsed.targetRole,
+                        resumeSkills = combinedParsedSkills,
+                        experienceLevel = normalizedExp
+                    )
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Parsing failed: ${e.message}", e)
@@ -570,34 +651,91 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         return true
     }
 
+    fun resolvedRecommendedRolesForSalary(
+        role: String = salaryEstimatorRole.value.ifBlank { targetRoleInput.value },
+        skills: List<String> = resolvedCandidateSkills()
+    ): List<String> {
+        val derived = RoleResumeAnalyzerEngine.recommendAdjacentRolesForResume(
+            resumeText = resumeInputText.value,
+            targetRole = role,
+            resumeJobTitles = salaryEstimatorJobTitles.value,
+            explicitSkills = skills
+        )
+        return (listOf(role) + recommendedTargetJobTitles.value + derived)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .take(4)
+    }
+
+    fun analyzeResumeSalaryDashboard(
+        role: String = salaryEstimatorRole.value.ifBlank { targetRoleInput.value }.ifBlank { "Senior Software Engineer" },
+        experienceLevel: String = resolvedCandidateExperienceLevel(),
+        location: String = salaryEstimatorLocation.value,
+        recommendedRoles: List<String> = resolvedRecommendedRolesForSalary(role)
+    ) {
+        val raw = resumeInputText.value
+        val parsed = parsedResumeState.value
+        val skills = resolvedCandidateSkills(raw)
+        val titles = RoleResumeAnalyzerEngine.extractResumeJobTitles(raw, parsed)
+            .ifEmpty { salaryEstimatorJobTitles.value }
+        syncRecommendedTargetJobTitles(recommendedRoles)
+        querySalaryEstimator(
+            role = role,
+            skills = skills,
+            experienceLevel = experienceLevel,
+            jobTitles = titles,
+            location = location,
+            recommendedRoles = recommendedRoles
+        )
+    }
+
     fun querySalaryEstimator(
         role: String,
         skills: List<String>,
         experienceLevel: String = salaryEstimatorExperience.value,
         jobTitles: List<String> = salaryEstimatorJobTitles.value,
-        location: String = salaryEstimatorLocation.value
+        location: String = salaryEstimatorLocation.value,
+        recommendedRoles: List<String> = resolvedRecommendedRolesForSalary(role, skills)
     ) {
         val resolvedLoc = location.trim().ifBlank { salaryEstimatorLocation.value }
+        val normalizedExp = normalizeExperienceLevel(experienceLevel)
         salaryEstimatorRole.value = role
         salaryEstimatorSkills.value = skills
-        salaryEstimatorExperience.value = experienceLevel
+        salaryEstimatorExperience.value = normalizedExp
         salaryEstimatorLocation.value = resolvedLoc
         salaryEstimatorJobTitles.value = jobTitles
         viewModelScope.launch {
             isSalaryEstimatorLoading.value = true
+            salaryEstimatorUiState.value = SalaryEstimatorUiState.Loading
             try {
-                val estimate = repository.estimateSalaryForSkills(
-                    skills = skills,
+                val result = repository.estimateRealtimeMarketSalaryWithGemini(
                     role = role,
-                    experienceLevel = experienceLevel,
+                    experienceLevel = normalizedExp,
+                    skills = skills,
                     resumeJobTitles = jobTitles,
                     resumeTextSnippet = resumeInputText.value,
-                    location = resolvedLoc
+                    location = resolvedLoc,
+                    recommendedRoles = recommendedRoles
                 )
-                salaryEstimatorResult.value = estimate
-                salaryEstimatorSourceBadge.value = "Gemini AI • $resolvedLoc"
+                result.onSuccess { estimate ->
+                    val badge = "Gemini 4 Hydrogen • Search Grounded • $resolvedLoc"
+                    salaryEstimatorResult.value = estimate
+                    salaryEstimatorSourceBadge.value = badge
+                    salaryEstimatorUiState.value = SalaryEstimatorUiState.Success(estimate, badge)
+                }.onFailure { err ->
+                    Log.e(TAG, "Gemini salary estimator query failed: ${err.message}", err)
+                    salaryEstimatorUiState.value = SalaryEstimatorUiState.Error(
+                        err.localizedMessage ?: "Failed to fetch live search-grounded market salary estimate."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Salary estimator query failed: ${e.message}")
+                Log.e(TAG, "Salary estimator query failed: ${e.message}", e)
+                salaryEstimatorUiState.value = SalaryEstimatorUiState.Error(
+                    e.localizedMessage ?: "Failed to fetch live search-grounded market salary estimate."
+                )
             } finally {
                 isSalaryEstimatorLoading.value = false
             }
@@ -626,6 +764,7 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         salaryEstimatorJobTitles.value = jobTitles
         viewModelScope.launch {
             isSalaryEstimatorLoading.value = true
+            salaryEstimatorUiState.value = SalaryEstimatorUiState.Loading
             try {
                 val estimate = repository.calculateSalaryEstimateFromExternalApi(
                     parsedExperience = parsedExperience.ifBlank { normalizedExp },
@@ -635,10 +774,17 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                     resumeJobTitles = jobTitles,
                     parsedResume = parsedResume
                 )
+                val badge = "External Salary API • $resolvedLoc"
                 salaryEstimatorResult.value = estimate
-                salaryEstimatorSourceBadge.value = "External Salary API • $resolvedLoc"
+                salaryEstimatorSourceBadge.value = badge
+                salaryEstimatorUiState.value = SalaryEstimatorUiState.Success(estimate, badge)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "External Salary API calculation failed: ${e.message}")
+                Log.e(TAG, "External Salary API calculation failed: ${e.message}", e)
+                salaryEstimatorUiState.value = SalaryEstimatorUiState.Error(
+                    e.localizedMessage ?: "External salary estimation failed."
+                )
             } finally {
                 isSalaryEstimatorLoading.value = false
             }
@@ -670,6 +816,14 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         salaryEstimatorLocation.value = resolvedLoc
         salaryEstimatorRole.value = resolvedRole
         salaryEstimatorSkills.value = detectedSkills
+        syncRecommendedTargetJobTitles(
+            listOf(resolvedRole) + titles + RoleResumeAnalyzerEngine.recommendAdjacentRolesForResume(
+                resumeText = raw,
+                targetRole = resolvedRole,
+                resumeJobTitles = titles,
+                explicitSkills = detectedSkills
+            )
+        )
         calculateSalaryEstimateFromExternalApi(
             parsedExperience = rawParsedExp,
             location = resolvedLoc,
@@ -678,6 +832,41 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
             jobTitles = titles,
             parsedResume = parsed
         )
+    }
+
+    fun applySavedSalaryEstimate(record: SalaryEstimateRecord) {
+        salaryEstimatorRole.value = record.targetRole
+        salaryEstimatorExperience.value = record.experienceLevel
+        salaryEstimatorLocation.value = record.location
+        val estimate = SalaryEstimation(
+            currency = record.currency,
+            minSalary = record.minSalary,
+            medianSalary = record.medianSalary,
+            maxSalary = record.maxSalary,
+            demandLevel = record.demandLevel,
+            topPayingSkills = record.topPayingSkills,
+            marketInsight = record.marketInsight,
+            yoyTrendPercent = record.yoyTrendPercent,
+            percentile25Salary = record.percentile25Salary,
+            percentile75Salary = record.percentile75Salary,
+            dataTimestampLabel = record.sourceBadge
+        )
+        val badge = "${record.sourceBadge} • ${record.location}"
+        salaryEstimatorResult.value = estimate
+        salaryEstimatorSourceBadge.value = badge
+        salaryEstimatorUiState.value = SalaryEstimatorUiState.Success(estimate, badge)
+    }
+
+    fun deleteSalaryEstimateRecord(id: String) {
+        viewModelScope.launch {
+            repository.deleteSalaryEstimate(id)
+        }
+    }
+
+    fun clearSalaryEstimateHistory() {
+        viewModelScope.launch {
+            repository.clearSalaryEstimates()
+        }
     }
 
     private fun normalizeExperienceLevel(raw: String): String {
@@ -779,21 +968,116 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
 
     fun updateTargetRole(role: String) {
         targetRoleInput.value = role
+        val trimmed = role.trim()
+        if (trimmed.isNotBlank()) {
+            selectedGapJobTitle.value = trimmed
+            salaryEstimatorRole.value = trimmed
+            if (!jobSearchQuery.value.trim().equals(trimmed, ignoreCase = true)) {
+                jobSearchQuery.value = trimmed
+                externalJobs.value = emptyList()
+            }
+            val currentSkills = resolvedCandidateSkills(resumeInputText.value)
+            if (currentSkills.isNotEmpty()) {
+                userSkillSetForGap.value = currentSkills
+            }
+            val benchmark = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+                targetRoleHint = trimmed,
+                resumeText = resumeInputText.value,
+                explicitUserSkills = currentSkills
+            )
+            targetRequiredSkillsForGap.value = benchmark.industryBenchmarks.map { it.skillName }
+            recomputeSkillGaps()
+        }
     }
 
     fun updateExperienceLevel(level: String) {
         experienceLevelInput.value = level
     }
 
+    fun updateJobDiscoveryFilter(updated: JobDiscoveryFilterState) {
+        jobDiscoveryFilterState.value = updated
+    }
+
+    fun resetJobDiscoveryFilters() {
+        jobDiscoveryFilterState.value = JobDiscoveryFilterState()
+    }
+
+    fun syncSkillGapsAndCoursesFromResume(
+        resumeText: String = resumeInputText.value,
+        targetRole: String = targetRoleInput.value.ifBlank { selectedGapJobTitle.value }
+    ) {
+        val cleanRole = targetRole.trim().ifBlank { "Senior Software Engineer" }
+        val extracted = RoleResumeAnalyzerEngine.extractGeneralSkills(resumeText)
+        val mergedSkills = (parsedResumeState.value?.technicalSkills.orEmpty() +
+            parsedResumeState.value?.softSkills.orEmpty() +
+            extracted +
+            userSkillSetForGap.value)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        if (mergedSkills.isNotEmpty()) {
+            userSkillSetForGap.value = mergedSkills
+        }
+        selectedGapJobTitle.value = cleanRole
+        selectedGapCompanyName.value = ""
+        val benchmark = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+            targetRoleHint = cleanRole,
+            resumeText = resumeText,
+            explicitUserSkills = mergedSkills
+        )
+        val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+            targetRole = cleanRole,
+            resumeText = resumeText,
+            explicitUserSkills = mergedSkills
+        )
+        targetRequiredSkillsForGap.value = (benchmark.industryBenchmarks.map { it.skillName } + cleanGaps)
+            .distinctBy { it.lowercase() }
+            .take(10)
+        recomputeSkillGaps()
+        recommendedCourses.value = emptyList()
+        loadCoursesForGaps(cleanRole, gapMissingSkills.value.ifEmpty { cleanGaps })
+    }
+
     fun loadSample(sample: SampleResume) {
         resumeInputText.value = sample.resumeText
         targetRoleInput.value = sample.targetRole
         experienceLevelInput.value = sample.experienceLevel
+        selectedFileName.value = null
+        parseStatusMessage.value = null
+
+        val extractedSkills = RoleResumeAnalyzerEngine.extractGeneralSkills(sample.resumeText)
+        if (extractedSkills.isNotEmpty()) {
+            userSkillSetForGap.value = extractedSkills
+        }
+        selectedGapJobTitle.value = sample.targetRole
+        selectedGapCompanyName.value = ""
+        val benchmark = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+            targetRoleHint = sample.targetRole,
+            resumeText = sample.resumeText,
+            explicitUserSkills = extractedSkills
+        )
+        targetRequiredSkillsForGap.value = benchmark.industryBenchmarks.map { it.skillName }
+        recomputeSkillGaps()
+        syncRecommendedTargetJobTitles(
+            listOf(sample.targetRole) + RoleResumeAnalyzerEngine.extractResumeJobTitles(sample.resumeText, null)
+        )
+        externalJobs.value = emptyList()
+        jobSearchQuery.value = sample.targetRole
+        searchExternalJobs(sample.targetRole, extractedSkills)
+        loadJobOpportunities(
+            resumeText = sample.resumeText,
+            targetRole = sample.targetRole,
+            resumeSkills = extractedSkills,
+            experienceLevel = sample.experienceLevel
+        )
+        loadCoursesForGaps(sample.targetRole, gapMissingSkills.value)
         syncSalaryEstimatorFromResume()
     }
 
     fun clearInput() {
         resumeInputText.value = ""
+        selectedFileName.value = null
+        parseStatusMessage.value = null
     }
 
     fun setDetailTab(tabIndex: Int) {
@@ -804,32 +1088,208 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         _uiState.value = ResumeUiState.Idle
     }
 
-    fun loadCoursesForGaps(targetRole: String, skillGaps: List<String>) {
+    fun loadCoursesForGaps(
+        targetRole: String = selectedGapJobTitle.value,
+        skillGaps: List<String> = gapMissingSkills.value
+    ) {
+        val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+            targetRole = targetRole,
+            resumeText = resumeInputText.value,
+            explicitUserSkills = userSkillSetForGap.value
+        ).let { fallbackGaps ->
+            val filtered = skillGaps
+                .map { it.substringBefore("(").trim() }
+                .filter {
+                    it.length in 2..40 &&
+                        !it.contains("absence", true) &&
+                        !it.contains("passive", true) &&
+                        !it.contains("under-detailed", true)
+                }
+            if (filtered.isNotEmpty()) filtered.distinctBy { it.lowercase() } else fallbackGaps
+        }
+
+        // Immediately show role- & gap-matched recommendations while Gemini refreshes asynchronously
+        val immediateCurated = RoleResumeAnalyzerEngine.getRoleMatchedCourses(
+            targetRole = targetRole,
+            skillGaps = cleanGaps,
+            matchedSkills = userSkillSetForGap.value,
+            experienceLevel = experienceLevelInput.value
+        )
+        if (recommendedCourses.value.isEmpty()) {
+            recommendedCourses.value = immediateCurated
+            courseRecommendationSource.value = "Curated Benchmark Catalog"
+        }
+
         viewModelScope.launch {
             isCoursesLoading.value = true
+            courseRecommendationError.value = null
             try {
-                val courses = repository.fetchCourseRecommendations(targetRole, skillGaps)
-                recommendedCourses.value = courses
+                val batch = repository.fetchCourseRecommendationsDetailed(
+                    targetRole = targetRole,
+                    skillGaps = cleanGaps,
+                    matchedSkills = userSkillSetForGap.value,
+                    experienceLevel = experienceLevelInput.value,
+                    resumeText = resumeInputText.value
+                )
+                recommendedCourses.value = batch.courses
+                courseRecommendationSource.value = batch.sourceLabel
+                courseRecommendationError.value = batch.errorMessage
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed loading course recommendations: ${e.message}")
+                courseRecommendationError.value = e.message ?: "Unable to refresh AI course recommendations."
+                if (recommendedCourses.value.isEmpty()) {
+                    recommendedCourses.value = immediateCurated
+                    courseRecommendationSource.value = "Curated Benchmark Catalog"
+                }
             } finally {
                 isCoursesLoading.value = false
             }
         }
     }
 
-    fun loadJobOpportunities(resumeText: String, targetRole: String) {
+    fun toggleSaveCourse(courseId: String) {
+        val current = savedCourseIds.value
+        savedCourseIds.value = if (current.contains(courseId)) current - courseId else current + courseId
+    }
+
+    fun completeCourseAndApplySkill(course: CourseRecommendation) {
+        val skill = course.skillCovered.trim()
+        if (skill.isBlank()) return
+        completedCourseSkills.value = completedCourseSkills.value + skill
+        markRecommendedSkillAsLearned(skill)
+    }
+
+    fun resolvedCandidateSkills(resumeText: String = resumeInputText.value): List<String> {
+        val parsed = parsedResumeState.value
+        val parsedTech = parsed?.technicalSkills.orEmpty()
+        val parsedSoft = parsed?.softSkills.orEmpty()
+        val extracted = if (resumeText.isNotBlank()) {
+            RoleResumeAnalyzerEngine.extractGeneralSkills(resumeText)
+        } else {
+            emptyList()
+        }
+        return (parsedTech + userSkillSetForGap.value + salaryEstimatorSkills.value + extracted + parsedSoft)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+    }
+
+    fun resolvedCandidateExperienceLevel(): String {
+        val parsedExp = parsedResumeState.value?.yearsOfExperience?.trim().orEmpty()
+        val inputExp = experienceLevelInput.value.trim()
+        val salaryExp = salaryEstimatorExperience.value.trim()
+        return when {
+            inputExp.isNotBlank() && inputExp != "Mid-Senior Level" -> inputExp
+            parsedExp.isNotBlank() -> parsedExp
+            inputExp.isNotBlank() -> inputExp
+            salaryExp.isNotBlank() -> salaryExp
+            else -> "Mid-Senior Level"
+        }
+    }
+
+    fun loadJobOpportunities(
+        resumeText: String = resumeInputText.value,
+        targetRole: String = targetRoleInput.value,
+        resumeSkills: List<String> = resolvedCandidateSkills(resumeText),
+        experienceLevel: String = resolvedCandidateExperienceLevel()
+    ) {
+        val resolvedRole = targetRole.trim()
+            .ifBlank { selectedGapJobTitle.value.trim() }
+            .ifBlank { "Software Engineer" }
+        val resolvedSkills = (resumeSkills + resolvedCandidateSkills(resumeText))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        val resolvedExp = experienceLevel.trim().ifBlank { resolvedCandidateExperienceLevel() }
+
         viewModelScope.launch {
             isJobsLoading.value = true
+            jobDiscoveryError.value = null
+            jobDiscoveryUiState.value = JobDiscoveryUiState.Loading
             try {
-                val jobs = repository.discoverJobOpportunities(resumeText, targetRole)
-                discoveredJobs.value = jobs
+                if (isOnline.value) {
+                    val result = repository.discoverPersonalizedJobsWithGemini(
+                        resumeText = resumeText,
+                        targetRole = resolvedRole,
+                        resumeSkills = resolvedSkills,
+                        experienceLevel = resolvedExp,
+                        filterPreferences = jobDiscoveryFilterState.value
+                    )
+                    result.onSuccess { jobs ->
+                        val badge = "Gemini AI • $resolvedExp"
+                        discoveredJobs.value = jobs
+                        jobDiscoverySourceBadge.value = badge
+                        jobDiscoveryError.value = null
+                        jobDiscoveryUiState.value = JobDiscoveryUiState.Success(jobs, badge)
+                    }.onFailure { err ->
+                        Log.e(TAG, "Gemini personalized job discovery failed: ${err.message}", err)
+                        val msg = err.localizedMessage ?: "Unable to fetch personalized job recommendations from Gemini."
+                        jobDiscoveryError.value = msg
+                        jobDiscoveryUiState.value = JobDiscoveryUiState.Error(msg)
+                    }
+                } else {
+                    loadOfflineJobOpportunitiesInternal(
+                        resumeText = resumeText,
+                        targetRole = resolvedRole,
+                        resumeSkills = resolvedSkills,
+                        experienceLevel = resolvedExp
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed loading job opportunities: ${e.message}")
+                Log.e(TAG, "Failed loading job opportunities: ${e.message}", e)
+                val msg = e.localizedMessage ?: "Failed loading personalized job opportunities."
+                jobDiscoveryError.value = msg
+                jobDiscoveryUiState.value = JobDiscoveryUiState.Error(msg)
             } finally {
                 isJobsLoading.value = false
             }
         }
+    }
+
+    fun loadOfflineJobOpportunitiesFallback(
+        resumeText: String = resumeInputText.value,
+        targetRole: String = targetRoleInput.value,
+        resumeSkills: List<String> = resolvedCandidateSkills(resumeText),
+        experienceLevel: String = resolvedCandidateExperienceLevel()
+    ) {
+        val resolvedRole = targetRole.trim()
+            .ifBlank { selectedGapJobTitle.value.trim() }
+            .ifBlank { "Software Engineer" }
+        val resolvedSkills = (resumeSkills + resolvedCandidateSkills(resumeText))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        val resolvedExp = experienceLevel.trim().ifBlank { resolvedCandidateExperienceLevel() }
+
+        loadOfflineJobOpportunitiesInternal(
+            resumeText = resumeText,
+            targetRole = resolvedRole,
+            resumeSkills = resolvedSkills,
+            experienceLevel = resolvedExp
+        )
+    }
+
+    private fun loadOfflineJobOpportunitiesInternal(
+        resumeText: String,
+        targetRole: String,
+        resumeSkills: List<String>,
+        experienceLevel: String
+    ) {
+        val offlineJobs = RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(
+            resumeText = resumeText,
+            targetRole = targetRole,
+            resumeSkills = resumeSkills,
+            experienceLevel = experienceLevel
+        )
+        val badge = "Role & Experience Match • $experienceLevel"
+        discoveredJobs.value = offlineJobs
+        jobDiscoverySourceBadge.value = badge
+        jobDiscoveryError.value = null
+        jobDiscoveryUiState.value = JobDiscoveryUiState.Success(offlineJobs, badge)
     }
 
     fun selectSavedAnalysis(analysis: ResumeAnalysisResult) {
@@ -837,13 +1297,43 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         activeDetailTab.value = 0
         _uiState.value = ResumeUiState.Success(analysis)
         val extracted = RoleResumeAnalyzerEngine.extractGeneralSkills(analysis.rawResumeText)
-        val userSkills = (extracted + analysis.strengths.map { it.area }).distinct()
+        val userSkills = (extracted + analysis.optimizedTemplate.coreCompetencies).distinctBy { it.lowercase() }
+        val resolvedExp = resolvedCandidateExperienceLevel()
         userSkillSetForGap.value = userSkills
         selectedGapJobTitle.value = analysis.targetRole
-        targetRequiredSkillsForGap.value = (analysis.weaknesses.map { it.area } + analysis.optimizedTemplate.coreCompetencies).distinct().take(8)
+        selectedGapCompanyName.value = ""
+        val benchmarkProfile = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+            targetRoleHint = analysis.targetRole,
+            resumeText = analysis.rawResumeText,
+            explicitUserSkills = userSkills
+        )
+        val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+            targetRole = analysis.targetRole,
+            resumeText = analysis.rawResumeText,
+            explicitUserSkills = userSkills,
+            weaknesses = analysis.weaknesses
+        )
+        targetRequiredSkillsForGap.value = (benchmarkProfile.industryBenchmarks.map { it.skillName } + cleanGaps)
+            .distinctBy { it.lowercase() }
+            .take(10)
         recomputeSkillGaps()
-        loadCoursesForGaps(analysis.targetRole, analysis.weaknesses.map { it.area })
-        loadJobOpportunities(analysis.rawResumeText, analysis.targetRole)
+        syncRecommendedTargetJobTitles(
+            listOf(analysis.targetRole) +
+                RoleResumeAnalyzerEngine.recommendAdjacentRolesForResume(
+                    resumeText = analysis.rawResumeText,
+                    targetRole = analysis.targetRole,
+                    explicitSkills = userSkills
+                )
+        )
+        salaryEstimatorRole.value = analysis.targetRole
+        salaryEstimatorSkills.value = userSkills
+        loadCoursesForGaps(analysis.targetRole, cleanGaps)
+        loadJobOpportunities(
+            resumeText = analysis.rawResumeText,
+            targetRole = analysis.targetRole,
+            resumeSkills = userSkills,
+            experienceLevel = resolvedExp
+        )
         searchExternalJobs(analysis.targetRole, userSkills)
     }
 
@@ -880,10 +1370,14 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                 val isDocx = displayName.endsWith(".docx", ignoreCase = true) || mimeType.contains("wordprocessingml")
                 val isPdf = displayName.endsWith(".pdf", ignoreCase = true) || mimeType.contains("pdf")
 
-                val extractedText = if (isDocx) {
-                    extractDocxText(context, uri)
-                } else {
-                    extractGeneralText(context, uri)
+                val extractedText = when {
+                    isDocx -> withContext(Dispatchers.IO) { extractDocxText(context, uri) }
+                    isPdf -> {
+                        val renderedOcr = extractPdfTextViaRendererAndOcr(context, uri)
+                        if (renderedOcr.length >= 40) renderedOcr
+                        else withContext(Dispatchers.IO) { extractGeneralText(context, uri) }
+                    }
+                    else -> withContext(Dispatchers.IO) { extractGeneralText(context, uri) }
                 }
 
                 if (extractedText.length >= 40) {
@@ -895,6 +1389,7 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                             extractedText.contains("Machine Learning", true) || extractedText.contains("AI", true) -> targetRoleInput.value = "AI / ML Engineer"
                             extractedText.contains("Product Manager", true) -> targetRoleInput.value = "Product Manager"
                             extractedText.contains("Full Stack", true) -> targetRoleInput.value = "Full Stack Engineer"
+                            extractedText.contains("Growth", true) || extractedText.contains("Marketing", true) -> targetRoleInput.value = "Growth Marketing Manager"
                             extractedText.contains("Software", true) -> targetRoleInput.value = "Software Engineer"
                         }
                     }
@@ -906,6 +1401,50 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                 _uiState.value = ResumeUiState.Error("Failed to open file: ${e.localizedMessage}")
             }
         }
+    }
+
+    private suspend fun extractPdfTextViaRendererAndOcr(context: Context, uri: Uri): String {
+        val pageBitmaps = withContext(Dispatchers.IO) {
+            val bitmaps = mutableListOf<Bitmap>()
+            try {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    PdfRenderer(pfd).use { renderer ->
+                        val pagesToScan = renderer.pageCount.coerceAtMost(3)
+                        for (index in 0 until pagesToScan) {
+                            renderer.openPage(index).use { page ->
+                                val width = (page.width * 2).coerceIn(800, 2200)
+                                val height = (page.height * 2).coerceIn(1000, 3000)
+                                val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                                bmp.eraseColor(AndroidColor.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                bitmaps.add(bmp)
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "PdfRenderer extraction skipped: ${e.message}")
+            }
+            bitmaps
+        }
+
+        if (pageBitmaps.isEmpty()) return ""
+        val sb = StringBuilder()
+        try {
+            ResumeTextRecognitionService().use { ocrService ->
+                for (bmp in pageBitmaps) {
+                    val ocrRes = ocrService.extractTextFromBitmap(bmp, 0).getOrNull()
+                    if (ocrRes != null && ocrRes.extractedText.isNotBlank()) {
+                        sb.appendLine(ocrRes.extractedText)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "PDF OCR recognition failed: ${e.message}")
+        } finally {
+            pageBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        }
+        return sb.toString().trim()
     }
 
     private fun extractDocxText(context: Context, uri: Uri): String {
@@ -998,20 +1537,39 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
                 }
 
                 val extracted = RoleResumeAnalyzerEngine.extractGeneralSkills(text)
-                val combinedSkills = (extracted + result.optimizedTemplate.coreCompetencies.take(4)).distinct()
+                val combinedSkills = (extracted + result.optimizedTemplate.coreCompetencies.take(4)).distinctBy { it.lowercase() }
                 userSkillSetForGap.value = combinedSkills
                 selectedGapJobTitle.value = result.targetRole
-                targetRequiredSkillsForGap.value = (result.weaknesses.map { it.area } + result.recommendedCompanies.flatMap { it.matchedSkills }).distinct().take(10)
+                selectedGapCompanyName.value = ""
+                val benchmarkProfile = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+                    targetRoleHint = result.targetRole,
+                    resumeText = text,
+                    explicitUserSkills = combinedSkills
+                )
+                val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+                    targetRole = result.targetRole,
+                    resumeText = text,
+                    explicitUserSkills = combinedSkills,
+                    weaknesses = result.weaknesses
+                )
+                targetRequiredSkillsForGap.value = (benchmarkProfile.industryBenchmarks.map { it.skillName } + cleanGaps)
+                    .distinctBy { it.lowercase() }
+                    .take(10)
                 syncRecommendedTargetJobTitles(
                     listOf(result.targetRole) + RoleResumeAnalyzerEngine.extractResumeJobTitles(text, parsedResumeState.value)
                 )
                 recomputeSkillGaps()
 
-                loadCoursesForGaps(result.targetRole, result.weaknesses.map { it.area })
-                loadJobOpportunities(result.rawResumeText.ifBlank { text }, result.targetRole)
+                loadCoursesForGaps(result.targetRole, cleanGaps)
+                loadJobOpportunities(
+                    resumeText = result.rawResumeText.ifBlank { text },
+                    targetRole = result.targetRole,
+                    resumeSkills = combinedSkills,
+                    experienceLevel = expLevel.ifBlank { resolvedCandidateExperienceLevel() }
+                )
                 searchExternalJobs(result.targetRole, combinedSkills)
                 refreshIndustryTags(result.rawResumeText.ifBlank { text }, result.targetRole)
-                refreshLearningRoadmap(result.targetRole, result.weaknesses.map { it.area })
+                refreshLearningRoadmap(result.targetRole, cleanGaps)
                 syncSalaryEstimatorFromResume()
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Gemini timed out; generating role- and resume-tailored analysis via RoleResumeAnalyzerEngine")
@@ -1041,15 +1599,38 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
 
     private fun syncPostAnalysisDiscovery(result: ResumeAnalysisResult, rawText: String) {
         val extracted = RoleResumeAnalyzerEngine.extractGeneralSkills(rawText)
-        userSkillSetForGap.value = extracted
+        val combinedSkills = (extracted + result.optimizedTemplate.coreCompetencies.take(4)).distinctBy { it.lowercase() }
+        userSkillSetForGap.value = combinedSkills
         selectedGapJobTitle.value = result.targetRole
-        targetRequiredSkillsForGap.value = (result.weaknesses.map { it.area } + result.recommendedCompanies.flatMap { it.matchedSkills }).distinct().take(10)
+        selectedGapCompanyName.value = ""
+        val benchmarkProfile = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+            targetRoleHint = result.targetRole,
+            resumeText = rawText,
+            explicitUserSkills = combinedSkills
+        )
+        val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+            targetRole = result.targetRole,
+            resumeText = rawText,
+            explicitUserSkills = combinedSkills,
+            weaknesses = result.weaknesses
+        )
+        targetRequiredSkillsForGap.value = (benchmarkProfile.industryBenchmarks.map { it.skillName } + cleanGaps)
+            .distinctBy { it.lowercase() }
+            .take(10)
+        syncRecommendedTargetJobTitles(
+            listOf(result.targetRole) + RoleResumeAnalyzerEngine.extractResumeJobTitles(rawText, parsedResumeState.value)
+        )
         recomputeSkillGaps()
-        loadCoursesForGaps(result.targetRole, result.weaknesses.map { it.area })
-        loadJobOpportunities(result.rawResumeText.ifBlank { rawText }, result.targetRole)
-        searchExternalJobs(result.targetRole, extracted)
+        loadCoursesForGaps(result.targetRole, cleanGaps)
+        loadJobOpportunities(
+            resumeText = result.rawResumeText.ifBlank { rawText },
+            targetRole = result.targetRole,
+            resumeSkills = combinedSkills,
+            experienceLevel = resolvedCandidateExperienceLevel()
+        )
+        searchExternalJobs(result.targetRole, combinedSkills)
         refreshIndustryTags(result.rawResumeText.ifBlank { rawText }, result.targetRole)
-        refreshLearningRoadmap(result.targetRole, result.weaknesses.map { it.area })
+        refreshLearningRoadmap(result.targetRole, cleanGaps)
     }
 
     // Specific function requested: uses Gemini API to estimate salary range based on parsed skills
@@ -1057,10 +1638,17 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
         viewModelScope.launch {
             isSalaryLoading.value = true
             try {
-                val estimate = repository.estimateSalaryForSkills(skills, role)
+                val estimate = repository.estimateSalaryForSkills(
+                    skills = skills,
+                    role = role,
+                    experienceLevel = salaryEstimatorExperience.value,
+                    location = salaryEstimatorLocation.value
+                )
                 dynamicSalaryState.value = estimate
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Salary range calculation failed: ${e.message}")
+                Log.e(TAG, "Salary range calculation failed: ${e.message}", e)
             } finally {
                 isSalaryLoading.value = false
             }
@@ -1261,6 +1849,61 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
 
     fun resetAudioEvaluationState() {
         audioEvaluationState.value = AudioEvaluationUiState.Idle
+    }
+
+    fun evaluateRecordedInterviewVideo(
+        videoFile: File,
+        question: String,
+        targetRole: String,
+        resumeContext: String,
+        durationSeconds: Int
+    ) {
+        viewModelScope.launch {
+            videoEvaluationState.value = VideoEvaluationUiState.Evaluating(
+                "Sending ${durationSeconds}s front-camera video to Gemini AI for style & clarity feedback..."
+            )
+            try {
+                val result = repository.evaluateVideoInterviewFile(
+                    videoFile = videoFile,
+                    mimeType = "video/mp4",
+                    question = question,
+                    targetRole = targetRole,
+                    resumeContext = resumeContext,
+                    durationSeconds = durationSeconds
+                )
+                result.onSuccess { feedback ->
+                    videoEvaluationState.value = VideoEvaluationUiState.Success(feedback)
+                    videoEvaluationHistory.value = listOf(feedback) + videoEvaluationHistory.value
+                    repository.saveInterviewSession(
+                        InterviewSessionRecord(
+                            targetRole = "${targetRole.ifBlank { "Target Role" }} (Video)",
+                            overallScore = feedback.overallScore,
+                            technicalScore = feedback.pacingAndStructureScore,
+                            clarityScore = feedback.clarityScore,
+                            problemSolvingScore = feedback.communicationStyleScore,
+                            questionCount = 1
+                        )
+                    )
+                    repository.unlockMilestone("mock_interview_pro")
+                }.onFailure { err ->
+                    val message = err.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "Gemini video evaluation failed. Check App Check & network connectivity."
+                    Log.e(TAG, "Video interview evaluation failed: $message", err)
+                    videoEvaluationState.value = VideoEvaluationUiState.Error(message)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Unexpected error during video interview evaluation", e)
+                videoEvaluationState.value = VideoEvaluationUiState.Error(
+                    e.localizedMessage ?: "Video evaluation failed."
+                )
+            }
+        }
+    }
+
+    fun resetVideoEvaluationState() {
+        videoEvaluationState.value = VideoEvaluationUiState.Idle
     }
 
     fun sendCoachMessage(promptText: String) {
@@ -1516,6 +2159,47 @@ class ResumeViewModel(val repository: ResumeRepository) : ViewModel() {
             }
         }
         parseAndSaveResume(clean)
+    }
+
+    fun saveStructuredScanResult(parsed: ParsedResumeData) {
+        viewModelScope.launch {
+            isParsingResume.value = true
+            parseStatusMessage.value = "Saving structured OCR resume fields..."
+            try {
+                val saved = repository.saveStructuredParsedResume(parsed)
+                parsedResumeState.value = saved
+                resumeInputText.value = saved.rawText
+                if (saved.targetRole.isNotBlank()) {
+                    targetRoleInput.value = saved.targetRole
+                    selectedGapJobTitle.value = saved.targetRole
+                    salaryEstimatorRole.value = saved.targetRole
+                }
+                val skills = (saved.technicalSkills + saved.softSkills).distinct()
+                if (skills.isNotEmpty()) {
+                    userSkillSetForGap.value = skills
+                    salaryEstimatorSkills.value = skills
+                }
+                val resolvedTarget = saved.targetRole.ifBlank { selectedGapJobTitle.value }
+                val benchmark = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+                    targetRoleHint = resolvedTarget,
+                    resumeText = saved.rawText,
+                    explicitUserSkills = skills
+                )
+                targetRequiredSkillsForGap.value = benchmark.industryBenchmarks.map { it.skillName }
+                val titles = RoleResumeAnalyzerEngine.extractResumeJobTitles(saved.rawText, saved)
+                syncRecommendedTargetJobTitles((listOf(saved.targetRole) + titles).filter { it.isNotBlank() })
+                recomputeSkillGaps()
+                loadCoursesForGaps(resolvedTarget, gapMissingSkills.value)
+                parseStatusMessage.value = "Saved structured scan for ${saved.candidateName.ifBlank { "Candidate" }}!"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed saving structured OCR resume: ${e.message}", e)
+                parseStatusMessage.value = "Save notice: ${e.localizedMessage}"
+            } finally {
+                isParsingResume.value = false
+            }
+        }
     }
 
     // ==========================================

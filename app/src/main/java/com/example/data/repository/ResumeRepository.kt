@@ -11,6 +11,7 @@ import com.example.data.local.ResumeDao
 import com.example.data.local.ResumeDatabase
 import com.example.data.local.ResumeEntity
 import com.example.data.local.ResumeVersionEntity
+import com.example.data.local.SalaryEstimateEntity
 import com.example.data.local.ScheduledInterviewEntity
 import com.example.data.local.UserProfileDao
 import com.example.data.local.UserProfileEntity
@@ -24,6 +25,7 @@ import com.example.data.model.CareerMilestoneItem
 import com.example.data.model.CompanyRecommendation
 import com.example.data.model.CoverLetterDraft
 import com.example.data.model.ExternalJobPosting
+import com.example.data.model.GroundingSource
 import com.example.data.model.InterviewChecklistItem
 import com.example.data.model.InterviewFlashcard
 import com.example.data.model.InterviewSessionRecord
@@ -39,6 +41,8 @@ import com.example.data.model.ResumeAnalysisResult
 import com.example.data.model.ResumeAuthenticityResult
 import com.example.data.model.ResumeImprovement
 import com.example.data.model.ResumeVersionItem
+import com.example.data.model.RoleSalaryComparisonItem
+import com.example.data.model.SalaryEstimateRecord
 import com.example.data.model.SalaryEstimation
 import com.example.data.model.ScheduledInterview
 import com.example.data.model.ScoreBreakdown
@@ -47,6 +51,7 @@ import com.example.data.model.SkillWeakness
 import com.example.data.model.SmartTipItem
 import com.example.data.model.LinkedInAuthState
 import com.example.data.model.LinkedInSyncedProfile
+import com.example.data.model.VideoInterviewFeedback
 import com.example.data.model.VoiceNote
 import com.example.data.model.WorkExperienceItem
 import com.example.data.remote.JobSearchApiService
@@ -54,7 +59,9 @@ import com.example.data.remote.LinkedInAuthService
 import com.example.data.remote.SalaryEstimationApiService
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GroundingMetadata
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
@@ -68,6 +75,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 private const val TAG = "ResumeRepository"
@@ -222,6 +230,52 @@ class ResumeRepository(private val context: Context) {
         )
     }
 
+    private val salaryEstimatorSchema = Schema.obj(
+        properties = mapOf(
+            "currency" to Schema.string(description = "3-letter ISO currency code, e.g. USD, GBP, EUR, INR"),
+            "minSalary" to Schema.integer(description = "Annual base/total compensation 10th percentile integer"),
+            "percentile25Salary" to Schema.integer(description = "Annual compensation 25th percentile integer"),
+            "medianSalary" to Schema.integer(description = "Annual compensation 50th percentile (median) integer"),
+            "percentile75Salary" to Schema.integer(description = "Annual compensation 75th percentile integer"),
+            "maxSalary" to Schema.integer(description = "Annual compensation 90th percentile integer"),
+            "demandLevel" to Schema.string(description = "Hiring market demand status, e.g. Very High Demand, Strong Growth, Competitive"),
+            "yoyTrendPercent" to Schema.string(description = "Year-over-year compensation trend delta, e.g. +6.8% YoY"),
+            "topPayingSkills" to Schema.array(
+                items = Schema.string(),
+                description = "3 to 4 highest-paying technical or leadership skills currently commanding a premium for this role"
+            ),
+            "salaryBoostPotential" to Schema.string(description = "Actionable upskilling compensation uplift estimate, e.g. +\$18k-\$30k with distributed AI systems expertise"),
+            "marketInsight" to Schema.string(description = "2-3 sentence analysis of current market compensation dynamics, supply/demand, and experience impact for this role"),
+            "marketTrendDrivers" to Schema.array(
+                items = Schema.string(),
+                description = "2 to 3 concrete current market drivers shaping compensation bands for this role and seniority"
+            )
+        ),
+        optionalProperties = listOf("percentile25Salary", "percentile75Salary")
+    )
+
+    private val salaryEstimatorModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = generationConfig {
+                temperature = 0.35f
+                responseMimeType = "application/json"
+                responseSchema = salaryEstimatorSchema
+            }
+        )
+    }
+
+    // Live Google Search Grounded model for up-to-date market salary trends and multi-role compensation analysis
+    private val searchGroundedMarketModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = generationConfig {
+                temperature = 0.25f
+            },
+            tools = listOf(Tool.googleSearch())
+        )
+    }
+
     private val audioInterviewEvalSchema = Schema.obj(
         properties = mapOf(
             "transcriptSummary" to Schema.string(description = "Accurate summary or transcript of what the candidate spoke in the audio recording"),
@@ -249,6 +303,122 @@ class ResumeRepository(private val context: Context) {
                 temperature = 0.4f
                 responseMimeType = "application/json"
                 responseSchema = audioInterviewEvalSchema
+            }
+        )
+    }
+
+    private val videoInterviewEvalSchema = Schema.obj(
+        properties = mapOf(
+            "overallScore" to Schema.integer(description = "Overall video interview response score 0 to 100"),
+            "communicationStyleScore" to Schema.integer(description = "Score 0 to 100 for warmth, engagement, eye framing, tone, and executive communication style"),
+            "clarityScore" to Schema.integer(description = "Score 0 to 100 for verbal articulation, conciseness, low filler words, and easy-to-follow clarity"),
+            "pacingAndStructureScore" to Schema.integer(description = "Score 0 to 100 for speaking cadence, pauses, and STAR response structure"),
+            "confidenceAndPresenceScore" to Schema.integer(description = "Score 0 to 100 for poise, posture, vocal steadiness, and on-camera confidence"),
+            "transcriptSummary" to Schema.string(description = "Concise summary of what the candidate communicated in the video clip"),
+            "communicationStyleFeedback" to Schema.string(description = "Detailed constructive evaluation of the candidate's communication style, tone, camera presence, and engagement"),
+            "clarityFeedback" to Schema.string(description = "Detailed constructive evaluation of verbal clarity, articulation, filler words, conciseness, and narrative flow"),
+            "strengths" to Schema.array(
+                items = Schema.string(),
+                description = "2 to 4 observed strengths in delivery, style, or content"
+            ),
+            "improvementTips" to Schema.array(
+                items = Schema.string(),
+                description = "2 to 4 actionable coaching tips to boost clarity and communication impact"
+            ),
+            "modelSuggestedAnswer" to Schema.string(description = "A concise, clear 3-4 sentence reference answer tailored to this question and role")
+        )
+    )
+
+    private val videoInterviewModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = generationConfig {
+                temperature = 0.4f
+                responseMimeType = "application/json"
+                responseSchema = videoInterviewEvalSchema
+            }
+        )
+    }
+
+    data class CourseRecommendationBatch(
+        val courses: List<com.example.data.model.CourseRecommendation>,
+        val sourceLabel: String,
+        val errorMessage: String? = null
+    )
+
+    private val courseRecommendationSchema = Schema.obj(
+        properties = mapOf(
+            "recommendations" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "courseName" to Schema.string(description = "Specific real online course or specialization title"),
+                        "platform" to Schema.string(description = "Verified online platform e.g. Coursera, Google Skillshop, DeepLearning.AI, AWS Skill Builder, Microsoft Learn, CNCF / Linux Foundation, freeCodeCamp, edX, or Udemy"),
+                        "skillCovered" to Schema.string(description = "The exact missing skill gap addressed"),
+                        "level" to Schema.string(description = "Beginner, Intermediate, or Advanced"),
+                        "isFree" to Schema.boolean(description = "True if free or free-to-audit"),
+                        "priceBadge" to Schema.string(description = "e.g. Free, Free to Audit, Free Course / Paid Exam, or Paid"),
+                        "description" to Schema.string(description = "Concise 1-2 sentence overview of hands-on skills and capstone projects covered"),
+                        "recommendationType" to Schema.string(description = "One of: Certification, Specialization Track, Hands-On Course"),
+                        "certificationName" to Schema.string(description = "Specific industry certification or professional certificate earned or prepared for, e.g. AWS Certified Solutions Architect - Associate, CKA, Google Cloud Professional ML Engineer, Meta Android Developer Certificate"),
+                        "estimatedDuration" to Schema.string(description = "Realistic study estimate e.g. 5 weeks • 5 hrs/wk"),
+                        "gapPriority" to Schema.string(description = "One of: Critical Gap, High Impact, Career Accelerator"),
+                        "whyRecommended" to Schema.string(description = "Personalized explanation linking the candidate's target role and detected resume gap to this course and certification"),
+                        "searchQuery" to Schema.string(description = "Clean keyword query for locating the course on the platform")
+                    )
+                ),
+                description = "5 to 6 personalized courses and certifications bridging the candidate's missing skill gaps"
+            )
+        )
+    )
+
+    private val courseRecommendationModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = generationConfig {
+                temperature = 0.35f
+                responseMimeType = "application/json"
+                responseSchema = courseRecommendationSchema
+            }
+        )
+    }
+
+    private val jobDiscoverySchema = Schema.obj(
+        properties = mapOf(
+            "jobs" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "jobTitle" to Schema.string(description = "Specific open job title aligned to the candidate's target role and experience level"),
+                        "companyName" to Schema.string(description = "Real hiring organization operating specifically in the target industry domain"),
+                        "location" to Schema.string(description = "Work location or remote/hybrid arrangement, e.g. Remote (US), Hybrid - Austin, TX, On-site - Seattle, WA"),
+                        "workplaceMode" to Schema.string(description = "One of: Remote, Hybrid, On-site"),
+                        "jobType" to Schema.string(description = "Employment type: Full-time, Contract, Part-time, or Internship"),
+                        "salaryEstimate" to Schema.string(description = "Realistic annual USD compensation range calibrated to the role and experience level"),
+                        "matchRate" to Schema.integer(description = "Integer 65 to 98 reflecting skill and experience-level alignment"),
+                        "experienceLevelFit" to Schema.string(description = "Seniority/experience fit for this opening, e.g. Senior (6-8 Yrs), Mid Level (3-5 Yrs), Entry Level"),
+                        "matchReason" to Schema.string(description = "1-2 sentences citing specific candidate resume skills and experience level matching this role"),
+                        "keySkills" to Schema.array(
+                            items = Schema.string(),
+                            description = "3 to 5 overlapping skills directly matching the candidate's provided resume skills"
+                        ),
+                        "missingSkillsToBridge" to Schema.array(
+                            items = Schema.string(),
+                            description = "1 to 3 growth/stretch skills expected at this role and experience level"
+                        ),
+                        "applySearchQuery" to Schema.string(description = "Targeted search query for locating live requisitions at this company")
+                    )
+                ),
+                description = "6 personalized job opportunities matched to the candidate's exact skills, experience level, and target role"
+            )
+        )
+    )
+
+    private val jobDiscoveryModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.8-flash",
+            generationConfig = generationConfig {
+                temperature = 0.45f
+                responseMimeType = "application/json"
+                responseSchema = jobDiscoverySchema
             }
         )
     }
@@ -294,14 +464,115 @@ class ResumeRepository(private val context: Context) {
         skills: List<String> = emptyList(),
         resumeJobTitles: List<String> = emptyList(),
         parsedResume: ParsedResumeData? = null
-    ): SalaryEstimation = SalaryEstimationApiService.calculateSalaryEstimate(
-        parsedExperience = parsedExperience,
-        location = location,
-        role = role,
-        skills = skills,
-        resumeJobTitles = resumeJobTitles,
-        parsedResume = parsedResume
-    )
+    ): SalaryEstimation {
+        val estimate = SalaryEstimationApiService.calculateSalaryEstimate(
+            parsedExperience = parsedExperience,
+            location = location,
+            role = role,
+            skills = skills,
+            resumeJobTitles = resumeJobTitles,
+            parsedResume = parsedResume
+        )
+        val resolvedRole = role.trim()
+            .ifBlank { parsedResume?.targetRole.orEmpty().trim() }
+            .ifBlank { resumeJobTitles.firstOrNull().orEmpty().trim() }
+            .ifBlank { "Software Engineer" }
+        saveSalaryEstimateSnapshot(
+            role = resolvedRole,
+            experienceLevel = parsedExperience.ifBlank { "Mid Level (3-5 Yrs)" },
+            location = location.ifBlank { "United States (Remote)" },
+            estimate = estimate,
+            sourceBadge = "External Salary API"
+        )
+        return estimate
+    }
+
+    suspend fun estimateRealtimeMarketSalaryWithGemini(
+        role: String,
+        experienceLevel: String,
+        skills: List<String> = emptyList(),
+        resumeJobTitles: List<String> = emptyList(),
+        resumeTextSnippet: String = "",
+        location: String = "United States (Remote)",
+        recommendedRoles: List<String> = emptyList()
+    ): Result<SalaryEstimation> = withContext(Dispatchers.IO) {
+        val resolvedRole = role.trim().ifBlank { resumeJobTitles.firstOrNull().orEmpty().trim() }
+        if (resolvedRole.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Please enter a target job role before requesting a Gemini salary estimate.")
+            )
+        }
+        val resolvedExp = experienceLevel.trim().ifBlank { "Mid Level (3-5 Yrs)" }
+        val resolvedLocation = location.trim().ifBlank { "United States (Remote)" }
+        val effectiveRecommendedRoles = (listOf(resolvedRole) + recommendedRoles +
+            RoleResumeAnalyzerEngine.recommendAdjacentRolesForResume(
+                resumeText = resumeTextSnippet,
+                targetRole = resolvedRole,
+                resumeJobTitles = resumeJobTitles,
+                explicitSkills = skills
+            ))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .take(4)
+
+        val prompt = buildGroundedSalaryDashboardPrompt(
+            role = resolvedRole,
+            experienceLevel = resolvedExp,
+            skills = skills,
+            recommendedRoles = effectiveRecommendedRoles,
+            resumeJobTitles = resumeJobTitles,
+            resumeTextSnippet = resumeTextSnippet,
+            location = resolvedLocation
+        )
+
+        try {
+            val response = withTimeout(60_000L) {
+                searchGroundedMarketModel.generateContent(prompt)
+            }
+            val rawText = response.text
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Gemini 4 Hydrogen returned an empty market salary response.")
+                )
+            val candidateGrounding = response.candidates.firstOrNull()?.groundingMetadata
+            val (searchQueries, groundingSources, searchEntryPointHtml) = extractGroundingDetails(candidateGrounding)
+
+            val parsed = parseGroundedSalaryDashboardResponse(
+                rawText = rawText,
+                role = resolvedRole,
+                experienceLevel = resolvedExp,
+                skills = skills,
+                recommendedRoles = effectiveRecommendedRoles,
+                resumeTextSnippet = resumeTextSnippet,
+                resumeJobTitles = resumeJobTitles,
+                location = resolvedLocation,
+                webSearchQueries = searchQueries,
+                groundingSources = groundingSources,
+                searchEntryPointHtml = searchEntryPointHtml
+            )
+
+            saveSalaryEstimateSnapshot(
+                role = resolvedRole,
+                experienceLevel = resolvedExp,
+                location = resolvedLocation,
+                estimate = parsed,
+                sourceBadge = "Gemini 4 Hydrogen • Search Grounded • $resolvedLocation"
+            )
+            Result.success(parsed)
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Gemini 4 Hydrogen grounded salary estimation timed out", e)
+            Result.failure(
+                Exception("Market salary estimation timed out after 60 seconds. Please try again.", e)
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini 4 Hydrogen market salary estimation failed: ${e.message}", e)
+            Result.failure(
+                Exception(e.localizedMessage ?: "Failed to fetch live search-grounded market salary estimate.", e)
+            )
+        }
+    }
 
     suspend fun estimateSalaryForSkills(
         skills: List<String>,
@@ -309,70 +580,17 @@ class ResumeRepository(private val context: Context) {
         experienceLevel: String = "Mid Level (3-5 Yrs)",
         resumeJobTitles: List<String> = emptyList(),
         resumeTextSnippet: String = "",
-        location: String = ""
-    ): SalaryEstimation = withContext(Dispatchers.IO) {
-        val resolvedLocation = location.trim().ifBlank { "United States (Remote)" }
-        val titlesText = if (resumeJobTitles.isNotEmpty()) {
-            resumeJobTitles.joinToString(", ")
-        } else {
-            role.ifBlank { "Not specified" }
-        }
-        val snippetSection = if (resumeTextSnippet.isNotBlank()) {
-            "\nResume Context Excerpt:\n${resumeTextSnippet.take(1200)}"
-        } else {
-            ""
-        }
-        val prompt = """
-            You are a Compensation & Labor Market Intelligence Analyst.
-            Analyze the candidate's target role, past/current job titles from their resume, experience level, location, and verified skills to estimate an accurate annual market salary range.
-
-            - Target Job Role: "${role.ifBlank { titlesText }}"
-            - Extracted Job Titles from Resume: [$titlesText]
-            - Experience Level / Seniority: "${experienceLevel.ifBlank { "Mid Level (3-5 Yrs)" }}"
-            - Location / Geographic Market: "$resolvedLocation"
-            - Skills: ${skills.joinToString(", ").ifBlank { "Core domain skills" }}$snippetSection
-
-            Return ONLY a valid JSON object with keys:
-            currency (string, e.g. "USD"),
-            minSalary (int, annual USD integer e.g. 125000),
-            medianSalary (int, annual USD integer),
-            maxSalary (int, annual USD integer),
-            demandLevel (string, e.g. "Very High Demand"),
-            topPayingSkills (array of 3-4 highest-leverage skill strings from this domain),
-            salaryBoostPotential (string, e.g. "+\$20k-\$35k with ..."),
-            marketInsight (string explaining how the resume's job titles + experience level + location + skills drive this compensation band).
-        """.trimIndent()
-
-        try {
-            val response = withTimeout(15_000L) {
-                salaryModel.generateContent(prompt)
-            }
-            val raw = response.text.orEmpty()
-            val clean = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            val json = JSONObject(clean)
-            parseSalaryObject(json)
-        } catch (e: TimeoutCancellationException) {
-            Log.w(TAG, "Salary estimation timed out; using external API + role/location/experience benchmark")
-            calculateSalaryEstimateFromExternalApi(
-                parsedExperience = experienceLevel,
-                location = resolvedLocation,
-                role = role,
-                skills = skills,
-                resumeJobTitles = resumeJobTitles
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Salary estimation failed: ${e.message}", e)
-            RoleResumeAnalyzerEngine.estimateSalaryOffline(
-                role = role,
-                experienceLevel = experienceLevel,
-                skills = skills,
-                resumeJobTitles = resumeJobTitles,
-                location = resolvedLocation
-            )
-        }
-    }
+        location: String = "",
+        recommendedRoles: List<String> = emptyList()
+    ): SalaryEstimation = estimateRealtimeMarketSalaryWithGemini(
+        role = role,
+        experienceLevel = experienceLevel,
+        skills = skills,
+        resumeJobTitles = resumeJobTitles,
+        resumeTextSnippet = resumeTextSnippet,
+        location = location,
+        recommendedRoles = recommendedRoles
+    ).getOrThrow()
 
     suspend fun checkResumeAuthenticity(resumeText: String): ResumeAuthenticityResult = withContext(Dispatchers.IO) {
         val localBaseline = ResumeAuthenticityDetector.evaluateForensically(resumeText)
@@ -533,87 +751,157 @@ class ResumeRepository(private val context: Context) {
 
     suspend fun fetchCourseRecommendations(
         targetRole: String,
-        skillGaps: List<String>
-    ): List<com.example.data.model.CourseRecommendation> = withContext(Dispatchers.IO) {
-        val signals = RoleResumeAnalyzerEngine.extractPromptSignals(skillGaps.joinToString(", "), targetRole)
-        val gapsStr = if (skillGaps.isNotEmpty()) skillGaps.joinToString(", ") else signals.missingBenchmarkSkills.take(4).joinToString(", ")
+        skillGaps: List<String>,
+        matchedSkills: List<String> = emptyList(),
+        experienceLevel: String = "",
+        resumeText: String = ""
+    ): List<com.example.data.model.CourseRecommendation> {
+        return fetchCourseRecommendationsDetailed(
+            targetRole = targetRole,
+            skillGaps = skillGaps,
+            matchedSkills = matchedSkills,
+            experienceLevel = experienceLevel,
+            resumeText = resumeText
+        ).courses
+    }
+
+    suspend fun fetchCourseRecommendationsDetailed(
+        targetRole: String,
+        skillGaps: List<String>,
+        matchedSkills: List<String> = emptyList(),
+        experienceLevel: String = "",
+        resumeText: String = ""
+    ): CourseRecommendationBatch = withContext(Dispatchers.IO) {
+        val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+            targetRole = targetRole,
+            resumeText = resumeText.ifBlank { skillGaps.joinToString(", ") },
+            explicitUserSkills = matchedSkills
+        ).let { derived ->
+            val explicitClean = skillGaps
+                .map { it.substringBefore("(").trim() }
+                .filter { it.length in 2..40 && !it.contains("absence", true) && !it.contains("passive", true) }
+            if (explicitClean.isNotEmpty()) explicitClean.distinctBy { it.lowercase() } else derived
+        }
+
+        val signals = RoleResumeAnalyzerEngine.extractPromptSignals(
+            resumeText.ifBlank { cleanGaps.joinToString(", ") },
+            targetRole
+        )
+        val gapsStr = cleanGaps.ifEmpty { signals.missingBenchmarkSkills }.take(6).joinToString(", ")
+        val matchedStr = matchedSkills.take(6).joinToString(", ").ifBlank { "General domain foundation" }
+        val expStr = experienceLevel.ifBlank { "Mid-Senior Level" }
+
         val prompt = """
-            You are an expert Curriculum Advisor specializing in ${signals.domainSector}.
-            Recommend 5 real, high-quality, role-specific online courses for a candidate targeting "${signals.effectiveRole}" to bridge these exact skill gaps: $gapsStr.
-            Choose courses directly relevant to ${signals.domainSector} from verified providers: Coursera, Google Skillshop, edX, Udemy, AWS Skill Builder, Microsoft Learn, freeCodeCamp, or specialized industry academies.
-            Return a JSON array of objects with keys:
-            - courseName: real course title targeting one of [$gapsStr]
-            - platform: platform name
-            - skillCovered: the specific missing skill for ${signals.effectiveRole}
-            - level: "Beginner", "Intermediate", or "Advanced"
-            - isFree: boolean (true if free or free audit available)
-            - priceBadge: e.g. "Free to Audit", "Free", or "Paid"
-            - description: 1-2 sentences explaining how this course closes the gap for "${signals.effectiveRole}"
-            - searchQuery: keyword string to search for this course
+            You are an expert Technical Curriculum & Certification Advisor specializing in ${signals.domainSector}.
+            Candidate Profile:
+            - Target Job Role: "${signals.effectiveRole}" ($expStr)
+            - Existing Verified Resume Skills: $matchedStr
+            - Identified Missing Skill Gaps to Bridge: $gapsStr
+
+            Recommend 5 to 6 personalized online courses AND specific industry certifications mapped directly to these missing skill gaps.
+            Prioritize respected learning platforms such as Coursera, Google Skillshop, DeepLearning.AI, AWS Skill Builder, Microsoft Learn, CNCF / Linux Foundation, freeCodeCamp, edX, and Udemy.
+            For each recommendation:
+            - Tie "skillCovered" directly to one of [$gapsStr].
+            - Provide a specific, recognized "certificationName" (e.g., AWS Certified Solutions Architect – Associate, Certified Kubernetes Administrator (CKA), Meta Android Developer Professional Certificate, DeepLearning.AI Generative AI, Microsoft Certified: Azure AI Engineer Associate, Google Data Analytics Professional Certificate) when applicable.
+            - Explain in "whyRecommended" why this helps THIS candidate bridge their gap for "${signals.effectiveRole}" building on [$matchedStr].
         """.trimIndent()
 
         try {
-            val response = withTimeout(30_000L) {
-                salaryModel.generateContent(prompt)
+            val response = withTimeout(45_000L) {
+                courseRecommendationModel.generateContent(prompt)
             }
             val raw = response.text.orEmpty()
             val clean = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
             val list = mutableListOf<com.example.data.model.CourseRecommendation>()
 
-            if (clean.startsWith("[")) {
-                val arr = org.json.JSONArray(clean)
+            val arr = when {
+                clean.startsWith("{") -> JSONObject(clean).optJSONArray("recommendations")
+                clean.startsWith("[") -> JSONArray(clean)
+                else -> null
+            }
+
+            if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val platform = obj.optString("platform", "Coursera")
-                    val query = obj.optString("searchQuery", obj.optString("courseName"))
-                    val url = buildPlatformUrl(platform, query)
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val platform = obj.optString("platform", "Coursera").ifBlank { "Coursera" }
+                    val courseName = obj.optString("courseName", "").trim()
+                    if (courseName.isBlank()) continue
+                    val skillCovered = obj.optString("skillCovered", cleanGaps.getOrElse(i) { "Core Architecture" }).trim()
+                    val query = obj.optString("searchQuery", "$courseName $skillCovered").ifBlank { courseName }
+                    val certName = obj.optString("certificationName", "").trim()
+                    val courseUrl = RoleResumeAnalyzerEngine.buildPlatformSearchUrl(platform, query)
+                    val certUrl = if (certName.isNotBlank()) {
+                        RoleResumeAnalyzerEngine.buildCertificationPortalUrl(platform, certName)
+                    } else {
+                        ""
+                    }
 
                     list.add(
                         com.example.data.model.CourseRecommendation(
-                            courseName = obj.optString("courseName", "Modern Architecture"),
+                            courseName = courseName,
                             platform = platform,
-                            skillCovered = obj.optString("skillCovered", "System Design"),
-                            level = obj.optString("level", "Intermediate"),
+                            skillCovered = skillCovered,
+                            level = obj.optString("level", "Intermediate").ifBlank { "Intermediate" },
                             isFree = obj.optBoolean("isFree", true),
-                            priceBadge = obj.optString("priceBadge", "Free to Audit"),
-                            description = obj.optString("description", "Comprehensive masterclass on modern engineering principles."),
-                            courseUrl = url
+                            priceBadge = obj.optString("priceBadge", "Free to Audit").ifBlank { "Free to Audit" },
+                            description = obj.optString("description", "Hands-on curriculum closing your $skillCovered gap for ${signals.effectiveRole}."),
+                            courseUrl = courseUrl,
+                            recommendationType = obj.optString("recommendationType", if (certName.isNotBlank()) "Certification" else "Hands-On Course"),
+                            certificationName = certName,
+                            certificationUrl = certUrl,
+                            estimatedDuration = obj.optString("estimatedDuration", "4-6 weeks").ifBlank { "4-6 weeks" },
+                            gapPriority = obj.optString("gapPriority", if (i < 2) "Critical Gap" else "High Impact"),
+                            whyRecommended = obj.optString(
+                                "whyRecommended",
+                                "Addresses your missing '$skillCovered' requirement for ${signals.effectiveRole}."
+                            )
                         )
                     )
                 }
             }
-            if (list.isNotEmpty()) list else getDefaultCourses(targetRole, skillGaps)
+
+            if (list.isNotEmpty()) {
+                CourseRecommendationBatch(
+                    courses = list,
+                    sourceLabel = "Gemini AI Curriculum"
+                )
+            } else {
+                CourseRecommendationBatch(
+                    courses = getDefaultCourses(targetRole, cleanGaps, matchedSkills, experienceLevel),
+                    sourceLabel = "Curated Benchmark Catalog"
+                )
+            }
         } catch (e: TimeoutCancellationException) {
-            Log.w(TAG, "Course recommendations timed out; using verified local recommendations: ${e.message}")
-            getDefaultCourses(targetRole, skillGaps)
+            Log.w(TAG, "Course recommendations timed out; using curated benchmark catalog: ${e.message}")
+            CourseRecommendationBatch(
+                courses = getDefaultCourses(targetRole, cleanGaps, matchedSkills, experienceLevel),
+                sourceLabel = "Curated Benchmark Catalog",
+                errorMessage = "Live AI curriculum timed out; showing verified benchmark courses & certifications."
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Course recommendations fetch failed: ${e.message}", e)
-            getDefaultCourses(targetRole, skillGaps)
+            CourseRecommendationBatch(
+                courses = getDefaultCourses(targetRole, cleanGaps, matchedSkills, experienceLevel),
+                sourceLabel = "Curated Benchmark Catalog",
+                errorMessage = "Offline/fallback mode active; showing verified benchmark courses & certifications."
+            )
         }
     }
 
-    private fun buildPlatformUrl(platform: String, query: String): String {
-        val encoded = try {
-            java.net.URLEncoder.encode(query, "UTF-8")
-        } catch (e: Exception) {
-            query.replace(" ", "+")
-        }
-        return when {
-            platform.contains("Coursera", true) -> "https://www.coursera.org/search?query=$encoded"
-            platform.contains("Google", true) -> "https://skillshop.exceedlms.com/student/catalog/browse?search=$encoded"
-            platform.contains("Udemy", true) -> "https://www.udemy.com/courses/search/?q=$encoded"
-            platform.contains("edX", true) -> "https://www.edx.org/search?q=$encoded"
-            platform.contains("Microsoft", true) -> "https://learn.microsoft.com/en-us/training/browse/?terms=$encoded"
-            platform.contains("AWS", true) -> "https://explore.skillbuilder.aws/learn"
-            platform.contains("freeCodeCamp", true) -> "https://www.freecodecamp.org/learn/"
-            else -> "https://www.google.com/search?q=${encoded}+online+course"
-        }
-    }
-
-    private fun getDefaultCourses(role: String, gaps: List<String>): List<com.example.data.model.CourseRecommendation> {
-        return RoleResumeAnalyzerEngine.getRoleMatchedCourses(role, gaps)
+    private fun getDefaultCourses(
+        role: String,
+        gaps: List<String>,
+        matchedSkills: List<String> = emptyList(),
+        experienceLevel: String = ""
+    ): List<com.example.data.model.CourseRecommendation> {
+        return RoleResumeAnalyzerEngine.getRoleMatchedCourses(
+            targetRole = role,
+            skillGaps = gaps,
+            matchedSkills = matchedSkills,
+            experienceLevel = experienceLevel
+        )
     }
 
     suspend fun generateMockInterviewQuestions(
@@ -967,74 +1255,324 @@ class ResumeRepository(private val context: Context) {
         }
     }
 
-    suspend fun discoverJobOpportunities(
-        resumeText: String,
-        targetRole: String
-    ): List<com.example.data.model.JobOpportunity> = withContext(Dispatchers.IO) {
-        val signals = RoleResumeAnalyzerEngine.extractPromptSignals(resumeText, targetRole)
-        val detectedStr = signals.matchedResumeSkills.take(10).joinToString(", ").ifBlank { "infer from resume" }
+    /**
+     * Evaluates a user's front-camera recorded video interview response via Firebase AI Logic multimodal Gemini inference,
+     * focusing on communication style, verbal clarity, pacing, and on-camera presence.
+     */
+    suspend fun evaluateVideoInterviewResponse(
+        videoBytes: ByteArray,
+        mimeType: String = "video/mp4",
+        question: String,
+        targetRole: String,
+        resumeContext: String,
+        durationSeconds: Int
+    ): Result<VideoInterviewFeedback> = withContext(Dispatchers.IO) {
+        if (videoBytes.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Recorded video is empty. Please record your front-camera answer before analyzing.")
+            )
+        }
+        val maxInlineBytes = 18 * 1024 * 1024
+        if (videoBytes.size > maxInlineBytes) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Video clip exceeds the 18 MB limit. Keep video answers concise (under ~90 seconds) and retry.")
+            )
+        }
+
         val prompt = """
-            Role Context: "${signals.effectiveRole}" | Industry Domain: "${signals.domainSector}"
-            Candidate's Detected Skills: [$detectedStr]
+            You are an Executive Communication Coach & Senior Hiring Manager evaluating a candidate's front-camera video interview clip.
+            Target Role: "${targetRole.ifBlank { "Software Engineer" }}"
+            Interview Question: "$question"
+            Video Duration: $durationSeconds seconds
+            Candidate Resume Context:
+            ${resumeContext.take(1500).ifBlank { "No resume summary provided." }}
 
-            Recommend 6 distinct, actively hiring employers operating specifically in ${signals.domainSector} with open requisitions matching "${signals.effectiveRole}" and this candidate's background.
-            CRITICAL: Do NOT return generic SaaS companies unless the target role is genuinely B2B SaaS engineering. Adapt employers, titles, salary bands, and match reasons strictly to "${signals.effectiveRole}" and the resume below:
-            $resumeText
-
-            Return a JSON array of 6 objects with keys:
-            - jobTitle: specific matching open job title aligned to "${signals.effectiveRole}"
-            - companyName: real hiring organization in ${signals.domainSector}
-            - location: e.g. "Remote", "Hybrid - San Francisco", "New York, NY"
-            - salaryEstimate: realistic range in USD for this role & industry
-            - matchRate: integer between 70 and 96 reflecting true overlap
-            - matchReason: 1 sentence citing exact candidate skills/experience matching this company
-            - keySkills: array of 3-4 skills from the candidate's resume relevant to this employer
-            - applySearchQuery: query string for searching open job requisitions
+            Watch and listen closely to the attached video recording.
+            Provide honest, specific, actionable feedback on:
+            1. Communication Style: tone, warmth, professional poise, eye framing/camera presence, and conversational confidence.
+            2. Clarity & Articulation: how clearly ideas are structured (e.g., STAR method), conciseness, pacing, and any filler words or rambling.
+            3. Observed strengths and concrete coaching tips tied directly to what is seen and heard in the clip.
         """.trimIndent()
 
         try {
-            val response = withTimeout(30_000L) {
-                salaryModel.generateContent(prompt)
-            }
-            val raw = response.text.orEmpty()
-            val clean = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            val list = mutableListOf<com.example.data.model.JobOpportunity>()
-
-            if (clean.startsWith("[")) {
-                val arr = org.json.JSONArray(clean)
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val skills = mutableListOf<String>()
-                    obj.optJSONArray("keySkills")?.let { sArr ->
-                        for (k in 0 until sArr.length()) skills.add(sArr.optString(k))
+            val response = withTimeout(60_000L) {
+                videoInterviewModel.generateContent(
+                    content {
+                        inlineData(videoBytes, mimeType)
+                        text(prompt)
                     }
-                    list.add(
-                        com.example.data.model.JobOpportunity(
-                            jobTitle = obj.optString("jobTitle", targetRole),
-                            companyName = obj.optString("companyName", "Tech Leader"),
-                            location = obj.optString("location", "Remote / Hybrid"),
-                            salaryEstimate = obj.optString("salaryEstimate", "$130k - $180k"),
-                            matchRate = obj.optInt("matchRate", 88),
-                            matchReason = obj.optString("matchReason", "Skill alignment with current job requisitions."),
-                            keySkills = skills,
-                            applySearchQuery = obj.optString("applySearchQuery", "${obj.optString("companyName")} careers ${obj.optString("jobTitle")}")
-                        )
-                    )
+                )
+            }
+            val jsonString = response.text
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Gemini returned an empty video evaluation response.")
+                )
+
+            val json = JSONObject(jsonString)
+            val strengthsArr = json.optJSONArray("strengths")
+            val strengths = if (strengthsArr != null) {
+                (0 until strengthsArr.length()).mapNotNull { i ->
+                    strengthsArr.optString(i).takeIf { it.isNotBlank() }
                 }
-            }
-            if (list.isNotEmpty()) {
-                list
             } else {
-                RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(resumeText, targetRole)
+                emptyList()
             }
+
+            val tipsArr = json.optJSONArray("improvementTips")
+            val tips = if (tipsArr != null) {
+                (0 until tipsArr.length()).mapNotNull { i ->
+                    tipsArr.optString(i).takeIf { it.isNotBlank() }
+                }
+            } else {
+                emptyList()
+            }
+
+            Result.success(
+                VideoInterviewFeedback(
+                    evaluatedQuestion = question,
+                    overallScore = json.optInt("overallScore", 0).coerceIn(0, 100),
+                    communicationStyleScore = json.optInt("communicationStyleScore", 0).coerceIn(0, 100),
+                    clarityScore = json.optInt("clarityScore", 0).coerceIn(0, 100),
+                    pacingAndStructureScore = json.optInt("pacingAndStructureScore", 0).coerceIn(0, 100),
+                    confidenceAndPresenceScore = json.optInt("confidenceAndPresenceScore", 0).coerceIn(0, 100),
+                    transcriptSummary = json.optString("transcriptSummary", ""),
+                    communicationStyleFeedback = json.optString("communicationStyleFeedback", ""),
+                    clarityFeedback = json.optString("clarityFeedback", ""),
+                    strengths = strengths,
+                    improvementTips = tips,
+                    modelSuggestedAnswer = json.optString("modelSuggestedAnswer", ""),
+                    recordedDurationSec = durationSeconds
+                )
+            )
         } catch (e: TimeoutCancellationException) {
-            Log.w(TAG, "Job discovery timed out; using role-matched offline job discovery: ${e.message}")
-            RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(resumeText, targetRole)
+            Log.e(TAG, "Gemini video interview evaluation timed out", e)
+            Result.failure(
+                IllegalStateException("Gemini video evaluation timed out after 60 seconds. Try a shorter clip or check connectivity.")
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Job discovery failed: ${e.message}", e)
-            RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(resumeText, targetRole)
+            Log.e(TAG, "Gemini video interview evaluation failed: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun evaluateVideoInterviewFile(
+        videoFile: File,
+        mimeType: String = "video/mp4",
+        question: String,
+        targetRole: String,
+        resumeContext: String,
+        durationSeconds: Int
+    ): Result<VideoInterviewFeedback> = withContext(Dispatchers.IO) {
+        if (!videoFile.exists() || videoFile.length() == 0L) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Recorded video file is missing or empty. Please record a response first.")
+            )
+        }
+        val maxInlineBytes = 18L * 1024L * 1024L
+        if (videoFile.length() > maxInlineBytes) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Video clip exceeds the 18 MB limit. Please record a shorter response.")
+            )
+        }
+        val bytes = videoFile.readBytes()
+        evaluateVideoInterviewResponse(
+            videoBytes = bytes,
+            mimeType = mimeType,
+            question = question,
+            targetRole = targetRole,
+            resumeContext = resumeContext,
+            durationSeconds = durationSeconds
+        )
+    }
+
+    internal fun buildPersonalizedJobDiscoveryPrompt(
+        resumeText: String,
+        targetRole: String,
+        resumeSkills: List<String>,
+        experienceLevel: String,
+        filterPreferences: com.example.data.model.JobDiscoveryFilterState = com.example.data.model.JobDiscoveryFilterState()
+    ): String {
+        val signals = RoleResumeAnalyzerEngine.extractPromptSignals(resumeText, targetRole)
+        val mergedSkills = (resumeSkills + signals.matchedResumeSkills + RoleResumeAnalyzerEngine.extractGeneralSkills(resumeText))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .take(16)
+        val skillsListText = mergedSkills.joinToString(", ").ifBlank { "infer core competencies from resume" }
+        val resolvedExperience = experienceLevel.trim().ifBlank { "Mid-Senior Level" }
+        val snippet = resumeText.trim().take(3500).ifBlank {
+            "Candidate seeking ${signals.effectiveRole} at $resolvedExperience with skills: $skillsListText"
+        }
+        val filterLines = buildString {
+            if (filterPreferences.workplace != com.example.data.model.WorkplaceFilter.ALL) {
+                appendLine("- Preferred Work Arrangement: STRICTLY \"${filterPreferences.workplace.label}\" roles.")
+            }
+            if (filterPreferences.salaryRange != com.example.data.model.SalaryRangeFilter.ALL) {
+                appendLine("- Target Compensation Band: within or overlapping \"${filterPreferences.salaryRange.label}\".")
+            }
+            if (filterPreferences.jobType != com.example.data.model.JobTypeFilter.ALL) {
+                appendLine("- Preferred Employment Type: STRICTLY \"${filterPreferences.jobType.label}\" positions.")
+            }
+        }.trim()
+
+        return """
+            You are an expert technical recruiter and career matcher. Generate 6 highly tailored job recommendations specifically calibrated to THIS individual candidate's profile:
+
+            - Target Role: "${signals.effectiveRole}"
+            - Industry Domain: "${signals.domainSector}"
+            - Candidate Experience Level: "$resolvedExperience"
+            - Candidate Verified Resume Skills: [$skillsListText]
+            ${if (filterLines.isNotBlank()) filterLines else ""}
+
+            Requirements:
+            1. Calibrate job titles, seniority expectations (e.g., Junior/Associate vs Mid-Level vs Senior vs Staff/Lead vs Director), and compensation bands strictly to "$resolvedExperience". Never recommend Staff/Executive titles to an Entry-Level candidate or Entry-Level roles to a Principal/Director candidate.
+            2. Prioritize openings where the candidate's verified skills [$skillsListText] provide strong overlap, and list those exact overlapping skills in "keySkills".
+            3. Identify 1-3 realistic stretch skills in "missingSkillsToBridge" expected for "${signals.effectiveRole}" at "$resolvedExperience" that are not yet strong in the candidate's skill set.
+            4. Recommend 6 distinct, real-world employers actively operating in "${signals.domainSector}" (avoid generic placeholder companies).
+            5. Populate "workplaceMode" (Remote, Hybrid, or On-site) and "jobType" (Full-time, Contract, Part-time, or Internship) accurately${if (filterPreferences.hasActiveFilters) ", prioritizing the candidate's active filter criteria above." else "."}
+            6. Reference exact skills from [$skillsListText] and the candidate's "$resolvedExperience" background in each "matchReason".
+
+            Candidate Resume Context:
+            $snippet
+        """.trimIndent()
+    }
+
+    internal fun parseJobDiscoveryJson(
+        rawJson: String,
+        targetRole: String,
+        experienceLevel: String,
+        userSkills: List<String>
+    ): List<com.example.data.model.JobOpportunity> {
+        val root = JSONObject(rawJson)
+        val arr = root.optJSONArray("jobs") ?: return emptyList()
+        val resolvedExp = experienceLevel.trim().ifBlank { "Mid-Senior Level" }
+        val list = mutableListOf<com.example.data.model.JobOpportunity>()
+
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val title = obj.optString("jobTitle").trim().ifBlank { targetRole.ifBlank { "Target Role" } }
+            val company = obj.optString("companyName").trim().ifBlank { continue }
+            val skills = mutableListOf<String>()
+            obj.optJSONArray("keySkills")?.let { sArr ->
+                for (k in 0 until sArr.length()) {
+                    val s = sArr.optString(k).trim()
+                    if (s.isNotBlank()) skills.add(s)
+                }
+            }
+            val missingSkills = mutableListOf<String>()
+            obj.optJSONArray("missingSkillsToBridge")?.let { mArr ->
+                for (k in 0 until mArr.length()) {
+                    val m = mArr.optString(k).trim()
+                    if (m.isNotBlank()) missingSkills.add(m)
+                }
+            }
+            val finalSkills = skills.distinctBy { it.lowercase() }
+                .ifEmpty { userSkills.take(4) }
+            val location = obj.optString("location").trim().ifBlank { "Remote / Hybrid" }
+            val workplaceMode = JobFilterMatcher.inferWorkplaceMode(
+                location = location,
+                explicitMode = obj.optString("workplaceMode").trim()
+            )
+            val jobType = obj.optString("jobType").trim().ifBlank { "Full-time" }
+
+            list.add(
+                com.example.data.model.JobOpportunity(
+                    jobTitle = title,
+                    companyName = company,
+                    location = location,
+                    salaryEstimate = obj.optString("salaryEstimate").trim().ifBlank { "$130k - $180k" },
+                    matchRate = obj.optInt("matchRate", 86).coerceIn(55, 98),
+                    matchReason = obj.optString("matchReason").trim()
+                        .ifBlank { "Aligned with your $resolvedExp experience and skills (${finalSkills.take(3).joinToString(", ")})." },
+                    keySkills = finalSkills,
+                    applySearchQuery = obj.optString("applySearchQuery").trim()
+                        .ifBlank { "$company careers $title" },
+                    experienceLevelFit = obj.optString("experienceLevelFit").trim().ifBlank { resolvedExp },
+                    missingSkillsToBridge = missingSkills.distinctBy { it.lowercase() },
+                    jobType = jobType,
+                    workplaceMode = workplaceMode
+                )
+            )
+        }
+        return list
+    }
+
+    suspend fun discoverPersonalizedJobsWithGemini(
+        resumeText: String,
+        targetRole: String,
+        resumeSkills: List<String>,
+        experienceLevel: String,
+        filterPreferences: com.example.data.model.JobDiscoveryFilterState = com.example.data.model.JobDiscoveryFilterState()
+    ): Result<List<com.example.data.model.JobOpportunity>> = withContext(Dispatchers.IO) {
+        val mergedSkills = (resumeSkills + RoleResumeAnalyzerEngine.extractGeneralSkills(resumeText))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+        if (targetRole.isBlank() && resumeText.isBlank() && mergedSkills.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Provide a target role, resume skills, or resume summary for job discovery.")
+            )
+        }
+
+        val prompt = buildPersonalizedJobDiscoveryPrompt(
+            resumeText = resumeText,
+            targetRole = targetRole,
+            resumeSkills = mergedSkills,
+            experienceLevel = experienceLevel,
+            filterPreferences = filterPreferences
+        )
+
+        try {
+            val response = withTimeout(45_000L) {
+                jobDiscoveryModel.generateContent(prompt)
+            }
+            val rawJson = response.text
+                ?: return@withContext Result.failure(IllegalStateException("Gemini returned an empty job discovery response."))
+            val parsedJobs = parseJobDiscoveryJson(
+                rawJson = rawJson,
+                targetRole = targetRole,
+                experienceLevel = experienceLevel,
+                userSkills = mergedSkills
+            )
+            if (parsedJobs.isEmpty()) {
+                Result.failure(IllegalStateException("Gemini returned no structured job recommendations."))
+            } else {
+                Result.success(parsedJobs)
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Gemini job discovery timed out: ${e.message}", e)
+            Result.failure(IllegalStateException("Job discovery timed out after 45 seconds. Please try again."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini job discovery failed: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun discoverJobOpportunities(
+        resumeText: String,
+        targetRole: String,
+        resumeSkills: List<String> = emptyList(),
+        experienceLevel: String = "",
+        filterPreferences: com.example.data.model.JobDiscoveryFilterState = com.example.data.model.JobDiscoveryFilterState()
+    ): List<com.example.data.model.JobOpportunity> {
+        val geminiResult = discoverPersonalizedJobsWithGemini(
+            resumeText = resumeText,
+            targetRole = targetRole,
+            resumeSkills = resumeSkills,
+            experienceLevel = experienceLevel,
+            filterPreferences = filterPreferences
+        )
+        return geminiResult.getOrElse {
+            RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(
+                resumeText = resumeText,
+                targetRole = targetRole,
+                resumeSkills = resumeSkills,
+                experienceLevel = experienceLevel
+            )
         }
     }
 
@@ -1346,22 +1884,7 @@ class ResumeRepository(private val context: Context) {
     }
 
     private fun parseSalaryObject(obj: JSONObject): SalaryEstimation {
-        val topPayingSkills = mutableListOf<String>()
-        obj.optJSONArray("topPayingSkills")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                topPayingSkills.add(arr.optString(i))
-            }
-        }
-        return SalaryEstimation(
-            currency = obj.optString("currency", "USD"),
-            minSalary = obj.optInt("minSalary", 95000),
-            medianSalary = obj.optInt("medianSalary", 135000),
-            maxSalary = obj.optInt("maxSalary", 175000),
-            demandLevel = obj.optString("demandLevel", "High Demand"),
-            topPayingSkills = topPayingSkills,
-            salaryBoostPotential = obj.optString("salaryBoostPotential", "+$15k-$25k with targeted certifications"),
-            marketInsight = obj.optString("marketInsight", "Strong market traction with competitive compensation.")
-        )
+        return parseSalaryJsonObject(obj)
     }
 
     private fun calculateGrade(score: Int): String = when {
@@ -1418,6 +1941,15 @@ class ResumeRepository(private val context: Context) {
             timestamp = result.timestamp
         )
         userProfileDao.saveProfileAndAnalysis(currentProfile, entity)
+        if (result.salaryEstimation.medianSalary > 0) {
+            saveSalaryEstimateSnapshot(
+                role = result.targetRole,
+                experienceLevel = currentProfile.experienceLevel.ifBlank { "Resume Benchmark" },
+                location = currentProfile.location.ifBlank { "Market Benchmark" },
+                estimate = result.salaryEstimation,
+                sourceBadge = "Resume Analysis • Score ${result.overallScore}%"
+            )
+        }
     }
 
     suspend fun deleteAnalysis(id: String) = withContext(Dispatchers.IO) {
@@ -1736,6 +2268,77 @@ class ResumeRepository(private val context: Context) {
         Log.d(TAG, "Saved parsed resume for ${parsed.candidateName} to Room DB (id=${parsed.id})")
 
         parsed
+    }
+
+    /**
+     * Persists user-verified structured resume fields (e.g. from ML Kit physical resume scanner)
+     * directly to Room database and merges into the primary user profile.
+     */
+    suspend fun saveStructuredParsedResume(parsed: ParsedResumeData): ParsedResumeData = withContext(Dispatchers.IO) {
+        val rawCombined = parsed.rawText.ifBlank {
+            buildString {
+                if (parsed.candidateName.isNotBlank()) appendLine(parsed.candidateName)
+                if (parsed.targetRole.isNotBlank()) appendLine(parsed.targetRole)
+                if (parsed.email.isNotBlank() || parsed.phone.isNotBlank()) {
+                    appendLine(listOf(parsed.email, parsed.phone, parsed.linkedinOrGithub).filter { it.isNotBlank() }.joinToString(" | "))
+                }
+                if (parsed.summary.isNotBlank()) {
+                    appendLine("SUMMARY")
+                    appendLine(parsed.summary)
+                }
+                if (parsed.technicalSkills.isNotEmpty() || parsed.softSkills.isNotEmpty()) {
+                    appendLine("SKILLS")
+                    appendLine((parsed.technicalSkills + parsed.softSkills).joinToString(", "))
+                }
+                if (parsed.workExperience.isNotEmpty()) {
+                    appendLine("EXPERIENCE")
+                    parsed.workExperience.forEach { exp ->
+                        appendLine("${exp.roleTitle} | ${exp.company} (${exp.period})")
+                        exp.bulletPoints.forEach { appendLine("- $it") }
+                    }
+                }
+                if (parsed.education.isNotBlank()) {
+                    appendLine("EDUCATION")
+                    appendLine(parsed.education)
+                }
+            }.trim()
+        }
+        val normalized = parsed.copy(
+            rawText = rawCombined,
+            timestamp = System.currentTimeMillis()
+        )
+        val entity = ParsedResumeEntity(
+            id = normalized.id,
+            candidateName = normalized.candidateName.ifBlank { "Candidate" },
+            email = normalized.email,
+            phone = normalized.phone,
+            linkedinOrGithub = normalized.linkedinOrGithub,
+            targetRole = normalized.targetRole.ifBlank { "Professional" },
+            summary = normalized.summary,
+            skillsJson = JSONArray((normalized.technicalSkills + normalized.softSkills).distinct()).toString(),
+            experienceJson = serializeWorkExperience(normalized.workExperience),
+            projectsJson = serializeProjectExperience(normalized.projects),
+            education = normalized.education,
+            yearsOfExperience = normalized.yearsOfExperience,
+            rawText = rawCombined,
+            timestamp = normalized.timestamp
+        )
+        resumeDao.insertParsedResume(entity)
+        val mergedProfile = mergePrimaryProfile(
+            fullName = normalized.candidateName,
+            email = normalized.email,
+            phone = normalized.phone,
+            targetRole = normalized.targetRole,
+            experienceLevel = normalized.yearsOfExperience,
+            summary = normalized.summary,
+            linkedinUrl = if (normalized.linkedinOrGithub.contains("linkedin", ignoreCase = true)) normalized.linkedinOrGithub else "",
+            githubOrPortfolioUrl = if (!normalized.linkedinOrGithub.contains("linkedin", ignoreCase = true)) normalized.linkedinOrGithub else "",
+            skills = (normalized.technicalSkills + normalized.softSkills).distinct(),
+            certifications = normalized.certifications,
+            educationSummary = normalized.education
+        )
+        userProfileDao.upsertProfile(mergedProfile)
+        normalized
     }
 
     fun getAllParsedResumes(): Flow<List<ParsedResumeData>> {
@@ -2970,6 +3573,105 @@ class ResumeRepository(private val context: Context) {
         resumeDao.deletePendingSyncItem(id)
     }
 
+    // ==========================================
+    // HISTORICAL SALARY ESTIMATES (ROOM DB)
+    // ==========================================
+
+    fun getAllSalaryEstimates(): Flow<List<SalaryEstimateRecord>> {
+        return resumeDao.getAllSalaryEstimates().map { entities ->
+            entities.map { entity ->
+                val skillsList = mutableListOf<String>()
+                try {
+                    val arr = JSONArray(entity.topPayingSkillsJson)
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotBlank()) skillsList.add(s)
+                    }
+                } catch (_: Exception) {
+                    // Ignore malformed skills json
+                }
+                SalaryEstimateRecord(
+                    id = entity.id,
+                    targetRole = entity.targetRole,
+                    experienceLevel = entity.experienceLevel,
+                    location = entity.location,
+                    currency = entity.currency,
+                    minSalary = entity.minSalary,
+                    percentile25Salary = entity.percentile25Salary,
+                    medianSalary = entity.medianSalary,
+                    percentile75Salary = entity.percentile75Salary,
+                    maxSalary = entity.maxSalary,
+                    demandLevel = entity.demandLevel,
+                    yoyTrendPercent = entity.yoyTrendPercent,
+                    sourceBadge = entity.sourceBadge,
+                    topPayingSkills = skillsList,
+                    marketInsight = entity.marketInsight,
+                    timestamp = entity.timestamp
+                )
+            }
+        }
+    }
+
+    suspend fun saveSalaryEstimate(record: SalaryEstimateRecord) = withContext(Dispatchers.IO) {
+        resumeDao.insertSalaryEstimate(
+            SalaryEstimateEntity(
+                id = record.id,
+                targetRole = record.targetRole.ifBlank { "Target Role" },
+                experienceLevel = record.experienceLevel.ifBlank { "Mid Level (3-5 Yrs)" },
+                location = record.location.ifBlank { "United States (Remote)" },
+                currency = record.currency.ifBlank { "USD" },
+                minSalary = record.minSalary,
+                percentile25Salary = record.percentile25Salary,
+                medianSalary = record.medianSalary,
+                percentile75Salary = record.percentile75Salary,
+                maxSalary = record.maxSalary,
+                demandLevel = record.demandLevel,
+                yoyTrendPercent = record.yoyTrendPercent,
+                sourceBadge = record.sourceBadge,
+                topPayingSkillsJson = JSONArray(record.topPayingSkills).toString(),
+                marketInsight = record.marketInsight,
+                timestamp = record.timestamp
+            )
+        )
+    }
+
+    private suspend fun saveSalaryEstimateSnapshot(
+        role: String,
+        experienceLevel: String,
+        location: String,
+        estimate: SalaryEstimation,
+        sourceBadge: String
+    ) {
+        if (estimate.medianSalary <= 0) return
+        saveSalaryEstimate(
+            SalaryEstimateRecord(
+                targetRole = role.ifBlank { "Target Role" },
+                experienceLevel = experienceLevel.ifBlank { "Mid Level (3-5 Yrs)" },
+                location = location.ifBlank { "United States (Remote)" },
+                currency = estimate.currency.ifBlank { "USD" },
+                minSalary = estimate.minSalary,
+                percentile25Salary = estimate.percentile25Salary,
+                medianSalary = estimate.medianSalary,
+                percentile75Salary = estimate.percentile75Salary,
+                maxSalary = estimate.maxSalary,
+                demandLevel = estimate.demandLevel,
+                yoyTrendPercent = estimate.yoyTrendPercent,
+                sourceBadge = sourceBadge,
+                topPayingSkills = estimate.topPayingSkills,
+                marketInsight = estimate.marketInsight,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteSalaryEstimate(id: String) = withContext(Dispatchers.IO) {
+        resumeDao.deleteSalaryEstimate(id)
+    }
+
+    suspend fun clearSalaryEstimates() = withContext(Dispatchers.IO) {
+        resumeDao.clearSalaryEstimates()
+    }
+
     suspend fun parseLinkedInProfileWithAi(
         rawInput: String,
         authState: LinkedInAuthState? = null
@@ -3106,6 +3808,282 @@ class ResumeRepository(private val context: Context) {
                 RESUME CONTENT TO EVALUATE:
                 $resumeText
             """.trimIndent()
+        }
+
+        fun buildGroundedSalaryDashboardPrompt(
+            role: String,
+            experienceLevel: String,
+            skills: List<String> = emptyList(),
+            recommendedRoles: List<String> = emptyList(),
+            resumeJobTitles: List<String> = emptyList(),
+            resumeTextSnippet: String = "",
+            location: String = "United States (Remote)"
+        ): String {
+            val titlesText = if (resumeJobTitles.isNotEmpty()) {
+                resumeJobTitles.joinToString(", ")
+            } else {
+                role
+            }
+            val rolesToCompare = (listOf(role) + recommendedRoles)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+                .take(4)
+            val snippetSection = if (resumeTextSnippet.isNotBlank()) {
+                "\nCandidate Resume Context:\n${resumeTextSnippet.take(1500)}"
+            } else {
+                ""
+            }
+            return """
+                You are a Live Compensation & Labor Market Intelligence Analyst.
+                Use Google Search to ground your answer in up-to-date 2025/2026 compensation benchmarks, remote/metro pay bands, YoY hiring salary trends, and role demand data.
+
+                Analyze the candidate's resume data against their primary target role AND the recommended job roles below:
+                - Primary Target Role: "$role"
+                - Recommended Job Roles to Compare: [${rolesToCompare.joinToString(", ")}]
+                - Experience Level / Seniority: "$experienceLevel"
+                - Geographic Market / Location: "$location"
+                - Extracted Job Titles from Resume: [$titlesText]
+                - Verified Candidate Skills: ${skills.joinToString(", ").ifBlank { "Core domain skills" }}$snippetSection
+
+                Return ONLY a valid JSON object (no markdown commentary before or after) matching this exact structure:
+                {
+                  "currency": "USD",
+                  "minSalary": 130000,
+                  "percentile25Salary": 148000,
+                  "medianSalary": 168000,
+                  "percentile75Salary": 192000,
+                  "maxSalary": 218000,
+                  "demandLevel": "Very High Demand",
+                  "yoyTrendPercent": "+6.8% YoY",
+                  "resumeSkillFitScore": 84,
+                  "topPayingSkills": ["Skill 1", "Skill 2", "Skill 3"],
+                  "salaryBoostPotential": "+$18k-$30k by adding ...",
+                  "marketInsight": "2-3 sentence grounded analysis referencing current market trends and how this candidate's resume stacks up.",
+                  "marketTrendDrivers": [
+                    "Live market trend driver 1 backed by search data",
+                    "Live market trend driver 2 backed by search data"
+                  ],
+                  "roleBenchmarks": [
+                    {
+                      "roleTitle": "${rolesToCompare.firstOrNull() ?: role}",
+                      "matchScore": 86,
+                      "minSalary": 130000,
+                      "medianSalary": 168000,
+                      "maxSalary": 218000,
+                      "yoyTrendPercent": "+6.8% YoY",
+                      "demandLevel": "Very High Demand",
+                      "matchedSkills": ["Skill A", "Skill B"],
+                      "premiumSkillsToAdd": ["Skill C"],
+                      "compensationSummary": "Short role compensation & resume fit summary."
+                    }
+                  ]
+                }
+
+                Rules:
+                - Populate "roleBenchmarks" for ALL roles in [${rolesToCompare.joinToString(", ")}].
+                - Enforce minSalary <= percentile25Salary <= medianSalary <= percentile75Salary <= maxSalary using realistic annual salary figures in the local/target currency.
+                - Base "resumeSkillFitScore" (0-100) and each role's "matchScore" strictly on overlap with the candidate's actual resume skills and experience.
+            """.trimIndent()
+        }
+
+        fun extractJsonObjectFromText(rawText: String): JSONObject {
+            val cleaned = rawText.trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val startIdx = cleaned.indexOf('{')
+            val endIdx = cleaned.lastIndexOf('}')
+            val jsonCandidate = if (startIdx >= 0 && endIdx > startIdx) {
+                cleaned.substring(startIdx, endIdx + 1)
+            } else {
+                cleaned
+            }
+            return JSONObject(jsonCandidate)
+        }
+
+        data class ExtractedGroundingInfo(
+            val webSearchQueries: List<String>,
+            val groundingSources: List<GroundingSource>,
+            val searchEntryPointHtml: String
+        )
+
+        fun extractGroundingDetails(metadata: GroundingMetadata?): ExtractedGroundingInfo {
+            if (metadata == null) {
+                return ExtractedGroundingInfo(emptyList(), emptyList(), "")
+            }
+            val queries = metadata.webSearchQueries
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+            val sources = metadata.groundingChunks.mapNotNull { chunk ->
+                val web = chunk.web ?: return@mapNotNull null
+                val uri = web.uri?.trim().orEmpty()
+                if (uri.isBlank()) return@mapNotNull null
+                val domain = web.domain?.trim().orEmpty()
+                val title = web.title?.trim().orEmpty().ifBlank { domain.ifBlank { "Verified Market Source" } }
+                GroundingSource(title = title, uri = uri, domain = domain)
+            }.distinctBy { it.uri }
+            val html = metadata.searchEntryPoint?.renderedContent?.trim().orEmpty()
+            return ExtractedGroundingInfo(queries, sources, html)
+        }
+
+        fun parseSalaryJsonObject(obj: JSONObject): SalaryEstimation {
+            val topPayingSkills = mutableListOf<String>()
+            obj.optJSONArray("topPayingSkills")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotBlank()) topPayingSkills.add(item)
+                }
+            }
+            val trendDrivers = mutableListOf<String>()
+            obj.optJSONArray("marketTrendDrivers")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotBlank()) trendDrivers.add(item)
+                }
+            }
+            val benchmarks = mutableListOf<RoleSalaryComparisonItem>()
+            obj.optJSONArray("roleBenchmarks")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val bObj = arr.optJSONObject(i) ?: continue
+                    val title = bObj.optString("roleTitle", "").trim()
+                    if (title.isBlank()) continue
+                    val matched = mutableListOf<String>()
+                    bObj.optJSONArray("matchedSkills")?.let { mArr ->
+                        for (j in 0 until mArr.length()) {
+                            val s = mArr.optString(j).trim()
+                            if (s.isNotBlank()) matched.add(s)
+                        }
+                    }
+                    val premium = mutableListOf<String>()
+                    bObj.optJSONArray("premiumSkillsToAdd")?.let { pArr ->
+                        for (j in 0 until pArr.length()) {
+                            val s = pArr.optString(j).trim()
+                            if (s.isNotBlank()) premium.add(s)
+                        }
+                    }
+                    val bMin = bObj.optInt("minSalary", 0).coerceAtLeast(15_000)
+                    val bMed = bObj.optInt("medianSalary", 0).coerceAtLeast(bMin)
+                    val bMax = bObj.optInt("maxSalary", 0).coerceAtLeast(bMed)
+                    benchmarks.add(
+                        RoleSalaryComparisonItem(
+                            roleTitle = title,
+                            matchScore = bObj.optInt("matchScore", 80).coerceIn(40, 99),
+                            minSalary = bMin,
+                            medianSalary = bMed,
+                            maxSalary = bMax,
+                            yoyTrendPercent = bObj.optString("yoyTrendPercent", "").trim(),
+                            demandLevel = bObj.optString("demandLevel", "High Demand").ifBlank { "High Demand" },
+                            matchedSkills = matched,
+                            premiumSkillsToAdd = premium,
+                            compensationSummary = bObj.optString("compensationSummary", "").trim()
+                        )
+                    )
+                }
+            }
+            val analyzedRoles = mutableListOf<String>()
+            obj.optJSONArray("recommendedRolesAnalyzed")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val r = arr.optString(i).trim()
+                    if (r.isNotBlank()) analyzedRoles.add(r)
+                }
+            }
+            return SalaryEstimation(
+                currency = obj.optString("currency", "USD").ifBlank { "USD" },
+                minSalary = obj.optInt("minSalary", 95000),
+                medianSalary = obj.optInt("medianSalary", 135000),
+                maxSalary = obj.optInt("maxSalary", 175000),
+                demandLevel = obj.optString("demandLevel", "High Demand").ifBlank { "High Demand" },
+                topPayingSkills = topPayingSkills,
+                salaryBoostPotential = obj.optString("salaryBoostPotential", "+$15k-$25k with targeted certifications"),
+                marketInsight = obj.optString("marketInsight", "Strong market traction with competitive compensation."),
+                yoyTrendPercent = obj.optString("yoyTrendPercent", ""),
+                marketTrendDrivers = trendDrivers,
+                percentile25Salary = obj.optInt("percentile25Salary", 0),
+                percentile75Salary = obj.optInt("percentile75Salary", 0),
+                dataTimestampLabel = obj.optString("dataTimestampLabel", ""),
+                roleBenchmarks = benchmarks,
+                resumeSkillFitScore = obj.optInt("resumeSkillFitScore", 0).coerceIn(0, 100),
+                recommendedRolesAnalyzed = analyzedRoles
+            )
+        }
+
+        fun parseGroundedSalaryDashboardResponse(
+            rawText: String,
+            role: String,
+            experienceLevel: String,
+            skills: List<String> = emptyList(),
+            recommendedRoles: List<String> = emptyList(),
+            resumeTextSnippet: String = "",
+            resumeJobTitles: List<String> = emptyList(),
+            location: String = "United States (Remote)",
+            webSearchQueries: List<String> = emptyList(),
+            groundingSources: List<GroundingSource> = emptyList(),
+            searchEntryPointHtml: String = ""
+        ): SalaryEstimation {
+            val json = extractJsonObjectFromText(rawText)
+            val est = parseSalaryJsonObject(json)
+            val safeMin = est.minSalary.coerceAtLeast(15_000)
+            val safeMedian = est.medianSalary.coerceAtLeast(safeMin)
+            val safeMax = est.maxSalary.coerceAtLeast(safeMedian)
+            val p25 = if (est.percentile25Salary in safeMin..safeMedian) {
+                est.percentile25Salary
+            } else {
+                safeMin + ((safeMedian - safeMin) * 0.45).toInt()
+            }
+            val p75 = if (est.percentile75Salary in safeMedian..safeMax) {
+                est.percentile75Salary
+            } else {
+                safeMedian + ((safeMax - safeMedian) * 0.50).toInt()
+            }
+
+            val fallbackComparisons = RoleResumeAnalyzerEngine.buildRoleSalaryComparisons(
+                role = role,
+                experienceLevel = experienceLevel,
+                skills = skills,
+                recommendedRoles = recommendedRoles,
+                resumeText = resumeTextSnippet,
+                resumeJobTitles = resumeJobTitles,
+                location = location
+            )
+            val mergedComparisons = if (est.roleBenchmarks.isNotEmpty()) {
+                val extra = fallbackComparisons.filter { fb ->
+                    est.roleBenchmarks.none { it.roleTitle.equals(fb.roleTitle, ignoreCase = true) }
+                }
+                (est.roleBenchmarks + extra).take(4)
+            } else {
+                fallbackComparisons
+            }
+
+            val resolvedFit = if (est.resumeSkillFitScore > 0) {
+                est.resumeSkillFitScore
+            } else {
+                mergedComparisons.firstOrNull()?.matchScore ?: 80
+            }
+
+            val analyzedRoleNames = (mergedComparisons.map { it.roleTitle } + recommendedRoles)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+                .take(4)
+
+            return est.copy(
+                minSalary = safeMin,
+                percentile25Salary = p25,
+                medianSalary = safeMedian,
+                percentile75Salary = p75,
+                maxSalary = safeMax,
+                dataTimestampLabel = "2026 Search-Grounded Market Estimate",
+                roleBenchmarks = mergedComparisons,
+                resumeSkillFitScore = resolvedFit,
+                recommendedRolesAnalyzed = analyzedRoleNames,
+                webSearchQueries = webSearchQueries,
+                groundingSources = groundingSources,
+                searchEntryPointHtml = searchEntryPointHtml,
+                modelUsed = "gemini-4-hydrogen"
+            )
         }
     }
 }

@@ -101,7 +101,8 @@ private val DEFAULT_ROLE_PRESETS = listOf(
 @Composable
 fun SkillBenchmarkScreen(
     viewModel: ResumeViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenVisualizationScreen: (() -> Unit)? = null
 ) {
     val targetRole by viewModel.selectedGapJobTitle.collectAsState()
     val resumeText by viewModel.resumeInputText.collectAsState()
@@ -161,6 +162,7 @@ fun SkillBenchmarkScreen(
                 )
             }
         },
+        onOpenVisualizationScreen = onOpenVisualizationScreen,
         onBack = onBack
     )
 }
@@ -172,6 +174,7 @@ fun SkillBenchmarkScreenContent(
     rolePresets: List<String> = DEFAULT_ROLE_PRESETS,
     onSelectRolePreset: (String) -> Unit = {},
     onAddSkill: (String) -> Unit = {},
+    onOpenVisualizationScreen: (() -> Unit)? = null,
     onBack: () -> Unit
 ) {
     var selectedFilter by remember { mutableStateOf(SkillBenchmarkFilter.ALL) }
@@ -270,6 +273,21 @@ fun SkillBenchmarkScreenContent(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (onOpenVisualizationScreen != null) {
+                    item(key = "open_visualizer_cta") {
+                        OutlinedButton(
+                            onClick = onOpenVisualizationScreen,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("benchmark_open_visualizer_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Plot Missing Qualifications in Data Visualizer", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
                 // 1. Hero Readiness & Progress Summary Card
                 item(key = "hero_readiness") {
                     Card(

@@ -717,7 +717,11 @@ fun LinkedInSyncSummaryScreen(
                             ) {
                                 syncedProfile.skills.take(16).forEach { skill ->
                                     SuggestionChip(
-                                        onClick = {},
+                                        onClick = {
+                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            clipboard?.setPrimaryClip(ClipData.newPlainText("Skill", skill))
+                                            Toast.makeText(context, "Copied \"$skill\"", Toast.LENGTH_SHORT).show()
+                                        },
                                         label = { Text(skill, fontSize = 11.sp) }
                                     )
                                 }

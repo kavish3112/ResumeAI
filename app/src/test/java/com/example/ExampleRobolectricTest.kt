@@ -5,7 +5,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -13,6 +15,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.ExternalJobPosting
 import com.example.data.model.SampleResumeData
@@ -30,7 +33,10 @@ import com.example.ui.components.ResumeAuthenticityCard
 import com.example.ui.components.ResumeKeywordHighlighterEngine
 import com.example.ui.components.ResumeScoreCard
 import com.example.ui.components.SalaryEstimator
+import com.example.ui.components.SkillStrengthsWeaknessesChartCard
 import com.example.ui.components.VoiceToTextNotes
+import com.example.ui.components.buildCompetencyChartPoints
+import com.example.ui.screens.ScoreDashboardScreenContent
 import com.example.util.InterviewReminderScheduler
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -102,9 +108,40 @@ import com.example.ui.components.RecommendedSkillsToLearnCard
 import com.example.ui.components.ResumeCameraScannerCard
 import com.example.ui.components.SkillTrendRadarChartCard
 import com.example.ui.components.buildHistoricalSkillTrendData
+import com.example.ui.components.VideoInterviewFeedbackSection
 import com.example.ui.screens.AudioMockInterviewScreenContent
+import com.example.ui.screens.InterviewStep
+import com.example.ui.screens.MockInterviewScreen
 import com.example.ui.screens.RecommendedSkillsScreenContent
+import com.example.ui.screens.SkillGapVisualizationScreenContent
 import com.example.ui.screens.SkillMatchedJobsContent
+import com.example.data.model.InterviewQuestion
+import com.example.data.model.RecordedVideoClip
+import com.example.data.model.VideoEvaluationUiState
+import com.example.data.model.VideoInterviewFeedback
+import com.example.data.model.CourseRecommendation
+import com.example.data.local.SalaryEstimateEntity
+import com.example.data.model.ResumeAnalysisResult
+import com.example.data.model.SalaryEstimateRecord
+import com.example.data.model.SalaryEstimation
+import com.example.data.model.SalaryEstimatorUiState
+import com.example.data.model.SkillWeakness
+import com.example.data.model.JobOpportunity
+import com.example.data.model.JobDiscoveryFilterState
+import com.example.data.model.JobTypeFilter
+import com.example.data.model.SalaryRangeFilter
+import com.example.data.model.WorkplaceFilter
+import com.example.data.remote.JobSearchApiService
+import com.example.data.repository.JobFilterMatcher
+import com.example.ui.components.CareerProgressTrackerCard
+import com.example.ui.components.CourseRecommendationsSection
+import com.example.ui.components.JobDiscoveryFilterBar
+import com.example.ui.components.JobDiscoverySection
+import com.example.data.model.GroundingSource
+import com.example.data.model.RoleSalaryComparisonItem
+import com.example.ui.components.SalaryEstimatorContent
+import com.example.ui.components.SalaryMarketDashboardCard
+import com.example.ui.screens.SalaryDashboardScreenContent
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -120,7 +157,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [36])
 class ExampleRobolectricTest {
 
     @get:Rule
@@ -1241,6 +1278,8 @@ class ExampleRobolectricTest {
         }
 
         composeTestRule.onNodeWithTag("ocr_review_result_card").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ocr_review_result_card")
+            .performScrollToNode(hasTestTag("camera_ocr_extracted_text_field"))
         composeTestRule.onNodeWithTag("camera_ocr_extracted_text_field").assertIsDisplayed()
         composeTestRule.onNodeWithTag("camera_confirm_ocr_button").performClick()
         composeTestRule.waitForIdle()
@@ -1984,5 +2023,1714 @@ class ExampleRobolectricTest {
         assertTrue(sharedFile!!.exists())
         composeTestRule.onNodeWithTag("parsed_pdf_status_banner").assertIsDisplayed()
     }
+
+    @Test
+    fun `resumeTextRecognitionService parses OCR text into structured resume fields and camera screen edits them`() {
+        val sampleOcr = """
+            Jordan Alvarez
+            Senior Android Engineer
+            jordan.alvarez@devmail.com | (415) 555-0199 | github.com/jordanalvarez
+            6+ years building offline-first Kotlin and Jetpack Compose mobile apps.
+
+            TECHNICAL SKILLS
+            Kotlin, Jetpack Compose, Coroutines, CameraX, ML Kit, Room
+
+            WORK EXPERIENCE
+            Staff Android Engineer | Nimbus Mobile (2022 - Present)
+            - Reduced cold start latency by 42% using Baseline Profiles.
+
+            EDUCATION
+            B.S. Computer Science, UC San Diego
+
+            CERTIFICATIONS
+            Google Associate Android Developer
+        """.trimIndent()
+
+        val parsed = ResumeTextRecognitionService.parseTextToStructuredResume(
+            extractedText = sampleOcr,
+            detectedEmail = "jordan.alvarez@devmail.com",
+            detectedPhone = "(415) 555-0199"
+        )
+        assertEquals("Jordan Alvarez", parsed.candidateName)
+        assertEquals("jordan.alvarez@devmail.com", parsed.email)
+        assertEquals("(415) 555-0199", parsed.phone)
+        assertTrue(parsed.linkedinOrGithub.contains("github.com/jordanalvarez"))
+        assertTrue(parsed.technicalSkills.containsAll(listOf("Kotlin", "Jetpack Compose", "CameraX")))
+        assertTrue(parsed.workExperience.isNotEmpty())
+        assertTrue(parsed.education.contains("UC San Diego"))
+        assertTrue(parsed.certifications.any { it.contains("Google Associate Android Developer") })
+
+        val ocrExtraction = ResumeOcrExtractionResult(
+            extractedText = sampleOcr,
+            rawText = sampleOcr,
+            blockCount = 5,
+            lineCount = 12,
+            detectedSections = listOf("Skills", "Experience", "Education", "Certifications"),
+            detectedEmail = "jordan.alvarez@devmail.com",
+            detectedPhone = "(415) 555-0199",
+            processingTimeMs = 31L
+        )
+        var confirmedStructured: ParsedResumeData? = null
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                ResumeCameraPreviewScreen(
+                    onTextExtractedConfirmed = {},
+                    onStructuredResumeConfirmed = { confirmedStructured = it },
+                    onBack = {},
+                    initialPermissionGrantedForTest = true,
+                    initialExtractionResultForTest = ocrExtraction
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("ocr_field_candidate_name").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ocr_review_result_card")
+            .performScrollToNode(hasTestTag("ocr_add_skill_input"))
+        composeTestRule.onNodeWithTag("ocr_add_skill_input").performTextInput("Firebase")
+        composeTestRule.onNodeWithTag("ocr_add_skill_button").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("camera_confirm_ocr_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertNotNull(confirmedStructured)
+        assertEquals("Jordan Alvarez", confirmedStructured!!.candidateName)
+        assertTrue(confirmedStructured!!.technicalSkills.contains("Firebase"))
+        assertEquals("jordan.alvarez@devmail.com", confirmedStructured!!.email)
+    }
+
+    @Test
+    fun `skillGapVisualizationScreenContent renders radar bar charts role switch missing filter and adds skill`() {
+        var currentRole by mutableStateOf("Senior Android Engineer")
+        var currentSkills by mutableStateOf(listOf("Kotlin", "Jetpack Compose"))
+        val sampleText = "Senior Android Engineer skilled in Kotlin and Jetpack Compose."
+
+        composeTestRule.setContent {
+            val profile = RoleResumeAnalyzerEngine.getIndustryBenchmarkProfile(
+                targetRoleHint = currentRole,
+                resumeText = sampleText,
+                explicitUserSkills = currentSkills
+            )
+            MaterialTheme {
+                SkillGapVisualizationScreenContent(
+                    benchmarkProfile = profile,
+                    onSelectRolePreset = { currentRole = it },
+                    onAcquireSkill = { skill ->
+                        currentSkills = (currentSkills + skill).distinct()
+                    },
+                    onOpenRecommendedSkills = {},
+                    onOpenBenchmarkScreen = {},
+                    onBack = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("skill_gap_visualization_screen").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("viz_summary_card").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("skill_viz_lazy_list")
+            .performScrollToNode(hasTestTag("viz_radar_canvas"))
+        composeTestRule.onNodeWithTag("viz_radar_canvas").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("skill_viz_lazy_list")
+            .performScrollToNode(hasTestTag("viz_bar_canvas"))
+        composeTestRule.onNodeWithTag("viz_bar_canvas").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("skill_viz_lazy_list")
+            .performScrollToNode(hasTestTag("viz_filter_missing"))
+        composeTestRule.onNodeWithTag("viz_filter_missing").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("skill_viz_lazy_list")
+            .performScrollToNode(hasTestTag("viz_acquire_skill_coroutines"))
+        composeTestRule.onNodeWithTag("viz_acquire_skill_coroutines").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(currentSkills.contains("Coroutines"))
+
+        composeTestRule.onNodeWithTag("skill_viz_lazy_list")
+            .performScrollToNode(hasTestTag("viz_role_chip_full_stack_engineer"))
+        composeTestRule.onNodeWithTag("viz_role_chip_full_stack_engineer").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Full Stack Engineer", currentRole)
+    }
+
+    @Test
+    fun `videoInterviewFeedbackSection and repository handle video validation style feedback and errors`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = ResumeRepository(context)
+
+        runBlocking {
+            val emptyRes = repo.evaluateVideoInterviewResponse(
+                videoBytes = ByteArray(0),
+                question = "Tell me about a system outage you resolved.",
+                targetRole = "Senior Android Engineer",
+                resumeContext = "Kotlin, Compose, Coroutines",
+                durationSeconds = 0
+            )
+            assertTrue(emptyRes.isFailure)
+
+            val hugeBytes = ByteArray(19 * 1024 * 1024)
+            val hugeRes = repo.evaluateVideoInterviewResponse(
+                videoBytes = hugeBytes,
+                question = "Tell me about a system outage you resolved.",
+                targetRole = "Senior Android Engineer",
+                resumeContext = "Kotlin, Compose, Coroutines",
+                durationSeconds = 95
+            )
+            assertTrue(hugeRes.isFailure)
+        }
+
+        val dummyFile = File(context.cacheDir, "sample_mock_video.mp4").apply {
+            writeBytes(ByteArray(2048) { 1 })
+        }
+        val clip = RecordedVideoClip(
+            filePath = dummyFile.absolutePath,
+            fileSizeBytes = dummyFile.length(),
+            durationSeconds = 38
+        )
+
+        var evalState by mutableStateOf<VideoEvaluationUiState>(VideoEvaluationUiState.Idle)
+        var evaluatedCalled = false
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                MockInterviewScreen(
+                    repository = repo,
+                    resumeText = "Senior Android Engineer with Kotlin and Compose.",
+                    initialTargetRole = "Senior Android Engineer",
+                    videoEvaluationState = evalState,
+                    onEvaluateVideo = { _, _, _, _ ->
+                        evaluatedCalled = true
+                        evalState = VideoEvaluationUiState.Success(
+                            VideoInterviewFeedback(
+                                evaluatedQuestion = "Tell me about leading a tough migration.",
+                                overallScore = 88,
+                                communicationStyleScore = 90,
+                                clarityScore = 86,
+                                pacingAndStructureScore = 87,
+                                confidenceAndPresenceScore = 89,
+                                transcriptSummary = "Led a modular Compose migration reducing build times by 30%.",
+                                communicationStyleFeedback = "Confident, structured, executive-ready delivery.",
+                                clarityFeedback = "Clear enunciation with steady pacing and zero filler words.",
+                                strengths = listOf("Strong STAR framing", "Direct eye contact"),
+                                improvementTips = listOf("Pause briefly before citing metrics."),
+                                modelSuggestedAnswer = "At OrbitPay, I led...",
+                                recordedDurationSec = 38
+                            )
+                        )
+                    },
+                    initialStepForTest = InterviewStep.IN_PROGRESS,
+                    initialQuestionsForTest = listOf(
+                        InterviewQuestion(
+                            questionNumber = 1,
+                            category = "Behavioral",
+                            questionText = "Tell me about leading a tough migration."
+                        )
+                    ),
+                    initialVideoClipForTest = clip,
+                    onBack = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("interview_toggle_camera_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("interview_toggle_mic_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("video_record_toggle_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("recorded_video_clip_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("analyze_video_interview_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        assertTrue(evaluatedCalled)
+        composeTestRule.onNodeWithTag("video_eval_result_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("video_eval_transcript_summary").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("88/100").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Confident, structured, executive-ready delivery.").performScrollTo().assertIsDisplayed()
+
+        evalState = VideoEvaluationUiState.Error("App Check verification failed.")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("video_eval_error_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("video_eval_retry_button").performScrollTo().assertIsDisplayed()
+        dummyFile.delete()
+    }
+
+    @Test
+    fun `mockInterviewScreen displays prep recent video coaching card and carries video feedback into report`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = ResumeRepository(context)
+        val sampleFeedback = VideoInterviewFeedback(
+            evaluatedQuestion = "Describe how you improved mobile reliability.",
+            overallScore = 91,
+            communicationStyleScore = 92,
+            clarityScore = 90,
+            pacingAndStructureScore = 89,
+            confidenceAndPresenceScore = 93,
+            transcriptSummary = "Introduced automated crash-free gating and reduced ANRs by 42%.",
+            communicationStyleFeedback = "Crisp executive framing with clear metric ownership.",
+            clarityFeedback = "Well-paced vocal delivery with distinct transitions.",
+            strengths = listOf("Clear STAR metrics", "Calm camera presence"),
+            improvementTips = listOf("Highlight cross-team rollout cadence earlier."),
+            modelSuggestedAnswer = "I led reliability engineering...",
+            recordedDurationSec = 44
+        )
+
+        var step by mutableStateOf(InterviewStep.PREPARATION)
+        var evalState by mutableStateOf<VideoEvaluationUiState>(VideoEvaluationUiState.Idle)
+        val dummyFile = File(context.cacheDir, "report_flow_video.mp4").apply {
+            writeBytes(ByteArray(2048) { 2 })
+        }
+        val clip = RecordedVideoClip(
+            filePath = dummyFile.absolutePath,
+            fileSizeBytes = dummyFile.length(),
+            durationSeconds = 44
+        )
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                androidx.compose.runtime.key(step) {
+                    MockInterviewScreen(
+                        repository = repo,
+                        resumeText = "Staff Android Engineer with CameraX and Compose experience.",
+                        initialTargetRole = "Staff Android Engineer",
+                        videoEvaluationState = evalState,
+                        videoEvaluationHistory = listOf(sampleFeedback),
+                        onEvaluateVideo = { _, _, _, _ ->
+                            evalState = VideoEvaluationUiState.Success(sampleFeedback)
+                        },
+                        initialStepForTest = step,
+                        initialQuestionsForTest = listOf(
+                            InterviewQuestion(
+                                questionNumber = 1,
+                                category = "Reliability",
+                                questionText = "Describe how you improved mobile reliability."
+                            )
+                        ),
+                        initialVideoClipForTest = clip,
+                        onBack = {}
+                    )
+                }
+            }
+        }
+
+        // 1. Preparation screen surfaces recent Gemini video coaching history
+        composeTestRule.onNodeWithTag("prep_recent_video_coaching_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Latest Gemini Video Feedback").assertIsDisplayed()
+        composeTestRule.onNodeWithText("91/100 • 1 clip(s)").assertIsDisplayed()
+
+        // 2. Switch to live session, evaluate recorded video, verify transcript sync & final report
+        step = InterviewStep.IN_PROGRESS
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("analyze_video_interview_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("video_eval_result_card").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("submit_answer_button").performScrollTo().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+            composeTestRule.onAllNodesWithTag("interview_report_lazy_list")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+
+        composeTestRule.onNodeWithTag("interview_report_lazy_list")
+            .performScrollToNode(hasTestTag("interview_report_video_feedback_section"))
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("interview_report_video_feedback_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("report_video_feedback_item_0").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Gemini Video Response Coaching (1)").assertIsDisplayed()
+
+        dummyFile.delete()
+    }
+
+    @Test
+    fun `personalized course and certification engine extracts clean skill gaps without prose weaknesses`() {
+        val proseWeaknesses = listOf(
+            SkillWeakness(
+                area = "Missing Key Senior Android Engineer Skills: Coroutines, Room, Hilt",
+                impactOnHiring = "Lowers ATS ranking",
+                recommendedFix = "Add Coroutines, Room, Hilt"
+            ),
+            SkillWeakness(
+                area = "Absence of Quantified Results & Metrics",
+                impactOnHiring = "No percentages",
+                recommendedFix = "Quantify metrics"
+            ),
+            SkillWeakness(
+                area = "Passive Responsibility Phrasing",
+                impactOnHiring = "Dilutes ownership",
+                recommendedFix = "Use action verbs"
+            )
+        )
+
+        val cleanGaps = RoleResumeAnalyzerEngine.extractCleanSkillGaps(
+            targetRole = "Senior Android Engineer",
+            resumeText = "Kotlin, Jetpack Compose",
+            explicitUserSkills = listOf("Kotlin", "Jetpack Compose"),
+            weaknesses = proseWeaknesses
+        )
+
+        assertTrue(cleanGaps.any { it.equals("Coroutines", ignoreCase = true) })
+        assertTrue(cleanGaps.any { it.equals("Room", ignoreCase = true) })
+        assertFalse(cleanGaps.any { it.contains("Absence of Quantified", ignoreCase = true) })
+        assertFalse(cleanGaps.any { it.contains("Passive Responsibility", ignoreCase = true) })
+
+        val courses = RoleResumeAnalyzerEngine.getRoleMatchedCourses(
+            targetRole = "DevOps / SRE",
+            skillGaps = listOf("Kubernetes", "AWS", "Terraform"),
+            matchedSkills = listOf("Docker", "Linux"),
+            experienceLevel = "Senior (6-8 Yrs)"
+        )
+
+        assertTrue(courses.isNotEmpty())
+        assertTrue(courses.any { it.platform.contains("CNCF", true) || it.platform.contains("AWS", true) })
+        assertTrue(courses.any { it.certificationName.contains("CKA", true) || it.certificationName.contains("AWS Certified", true) })
+        assertTrue(courses.all { it.courseUrl.startsWith("https://") })
+        assertTrue(courses.all { it.certificationUrl.startsWith("https://") })
+        assertTrue(courses.all { it.whyRecommended.contains("DevOps / SRE", ignoreCase = true) })
+    }
+
+    @Test
+    fun `courseRecommendationsSection filters by platform certification saved and fires callbacks`() {
+        val courses = listOf(
+            CourseRecommendation(
+                id = "c1",
+                courseName = "AWS Cloud Architecting Path",
+                platform = "AWS Skill Builder",
+                skillCovered = "AWS",
+                level = "Intermediate",
+                isFree = true,
+                priceBadge = "Free Tier",
+                description = "Design resilient multi-region AWS architectures.",
+                courseUrl = "https://explore.skillbuilder.aws/learn",
+                recommendationType = "Certification",
+                certificationName = "AWS Certified Solutions Architect – Associate",
+                certificationUrl = "https://aws.amazon.com/certification/",
+                estimatedDuration = "6 weeks",
+                gapPriority = "Critical Gap",
+                whyRecommended = "Bridges your missing AWS skill for Senior Cloud Engineer."
+            ),
+            CourseRecommendation(
+                id = "c2",
+                courseName = "Deep Learning & RAG Specialization",
+                platform = "DeepLearning.AI",
+                skillCovered = "RAG",
+                level = "Advanced",
+                isFree = false,
+                priceBadge = "Paid",
+                description = "Hands-on production RAG and LLM pipelines.",
+                courseUrl = "https://www.deeplearning.ai/courses/",
+                recommendationType = "Hands-On Course",
+                certificationName = "",
+                certificationUrl = "",
+                estimatedDuration = "4 weeks",
+                gapPriority = "High Impact",
+                whyRecommended = "Strengthens applied generative AI experience."
+            )
+        )
+
+        var savedIds by mutableStateOf(setOf<String>())
+        var completedSkills by mutableStateOf(setOf<String>())
+        var refreshCount = 0
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                androidx.compose.foundation.layout.Column(
+                    modifier = androidx.compose.foundation.rememberScrollState().let {
+                        androidx.compose.ui.Modifier.verticalScroll(it)
+                    }
+                ) {
+                    CourseRecommendationsSection(
+                        courses = courses,
+                        targetRole = "AI Cloud Architect",
+                        missingSkills = listOf("AWS", "RAG"),
+                        sourceLabel = "Gemini AI Curriculum",
+                        savedCourseIds = savedIds,
+                        completedSkills = completedSkills,
+                        onRefresh = { refreshCount++ },
+                        onToggleSave = { c ->
+                            savedIds = if (savedIds.contains(c.id)) savedIds - c.id else savedIds + c.id
+                        },
+                        onMarkSkillCovered = { c ->
+                            completedSkills = completedSkills + c.skillCovered
+                        }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("course_recommendations_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("course_source_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("course_card_1").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("course_card_2").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("certification_spotlight_1").performScrollTo().assertIsDisplayed()
+
+        // Filter to Certifications only -> c1 remains, c2 disappears
+        composeTestRule.onNodeWithTag("course_mode_chip_certifications").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("course_card_1").assertIsDisplayed()
+        assertEquals(0, composeTestRule.onAllNodesWithText("Deep Learning & RAG Specialization").fetchSemanticsNodes().size)
+
+        // Reset to All and filter by DeepLearning.AI platform
+        composeTestRule.onNodeWithTag("course_mode_chip_all").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("platform_filter_chip_deeplearning_ai").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Deep Learning & RAG Specialization").assertIsDisplayed()
+
+        // Reset to All, test bookmark + mark skill covered + refresh
+        composeTestRule.onNodeWithTag("platform_filter_chip_all").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("save_course_button_1").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("apply_course_skill_button_1").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("refresh_courses_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        assertTrue(savedIds.contains("c1"))
+        assertTrue(completedSkills.contains("AWS"))
+        assertEquals(1, refreshCount)
+    }
+
+    @Test
+    fun `resumeViewModel seeds gap courses and updates missing skills when course skill is completed`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = ResumeRepository(context)
+        val viewModel = ResumeViewModel(repo)
+
+        val courses = viewModel.recommendedCourses.value
+        assertTrue("ViewModel should seed role-matched courses immediately", courses.isNotEmpty())
+        assertTrue(courses.any { it.certificationName.isNotBlank() })
+
+        val sample = SampleResumeData.samples.first()
+        val sampleAnalysis = RoleResumeAnalyzerEngine.analyzeResumeLocally(
+            resumeText = sample.resumeText,
+            targetRoleHint = "DevOps / SRE",
+            experienceLevelHint = "Senior (6-8 Yrs)"
+        )
+        viewModel.selectSavedAnalysis(sampleAnalysis)
+
+        val missingBefore = viewModel.gapMissingSkills.value
+        assertTrue(missingBefore.isNotEmpty())
+        assertFalse(missingBefore.any { it.contains("Absence of", ignoreCase = true) })
+
+        val targetCourse = viewModel.recommendedCourses.value.firstOrNull {
+            missingBefore.any { m -> m.equals(it.skillCovered, ignoreCase = true) }
+        } ?: viewModel.recommendedCourses.value.first()
+
+        viewModel.toggleSaveCourse(targetCourse.id)
+        assertTrue(viewModel.savedCourseIds.value.contains(targetCourse.id))
+
+        viewModel.completeCourseAndApplySkill(targetCourse)
+        assertTrue(viewModel.completedCourseSkills.value.contains(targetCourse.skillCovered))
+        assertTrue(viewModel.userSkillSetForGap.value.any { it.equals(targetCourse.skillCovered, ignoreCase = true) })
+    }
+
+    @Test
+    fun `buildCompetencyChartPoints maps strengths high and weaknesses below benchmark deterministically`() {
+        val sample = SampleResumeData.samples.first()
+        val analysis = RoleResumeAnalyzerEngine.analyzeResumeLocally(
+            resumeText = sample.resumeText,
+            targetRoleHint = sample.targetRole,
+            experienceLevelHint = sample.experienceLevel
+        )
+
+        val points = buildCompetencyChartPoints(
+            strengths = analysis.strengths,
+            weaknesses = analysis.weaknesses,
+            breakdown = analysis.scoreBreakdown
+        )
+
+        assertEquals(analysis.strengths.size + analysis.weaknesses.size, points.size)
+        assertTrue(points.filter { it.isStrength }.all { it.score >= 70 })
+        assertTrue(points.filter { !it.isStrength }.all { it.score < 65 })
+    }
+
+    @Test
+    fun `scoreDashboardScreen renders score gauge donut chart strengths weaknesses bars and interactive filters`() {
+        val sample = SampleResumeData.samples.first()
+        val analysis = RoleResumeAnalyzerEngine.analyzeResumeLocally(
+            resumeText = sample.resumeText,
+            targetRoleHint = sample.targetRole,
+            experienceLevelHint = sample.experienceLevel
+        )
+
+        var backPressed = false
+        var improvementsOpened = false
+        var skillGapsOpened = false
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                ScoreDashboardScreenContent(
+                    result = analysis,
+                    sourceLabel = "Active AI Resume Evaluation",
+                    isPreviewMode = false,
+                    onOpenImprovements = { improvementsOpened = true },
+                    onOpenSkillGaps = { skillGapsOpened = true },
+                    onBack = { backPressed = true }
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("score_dashboard_screen").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("dashboard_source_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("resume_score_card").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("resume_score_gauge_canvas").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("resume_score_bar_canvas").performScrollTo().assertIsDisplayed()
+
+        // Scroll to Balance Donut Chart & verify
+        composeTestRule.onNodeWithTag("score_dashboard_lazy_list")
+            .performScrollToNode(hasTestTag("competency_balance_donut_card"))
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("competency_balance_donut_card").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("competency_donut_canvas").performScrollTo().assertIsDisplayed()
+
+        // Scroll to Strengths vs. Weaknesses Cartesian Chart & inspect bar chips + filters
+        composeTestRule.onNodeWithTag("score_dashboard_lazy_list")
+            .performScrollToNode(hasTestTag("strengths_weaknesses_chart_card"))
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("strengths_weaknesses_bar_canvas").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("strength_weakness_chart_tooltip").performScrollTo().assertIsDisplayed()
+
+        // Filter to Weaknesses -> tooltip & list adapt cleanly
+        composeTestRule.onNodeWithTag("dashboard_filter_weaknesses").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        if (analysis.weaknesses.isNotEmpty()) {
+            composeTestRule.onNodeWithTag("strength_weakness_chart_tooltip").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("score_dashboard_lazy_list")
+                .performScrollToNode(hasTestTag("dashboard_weakness_card_0"))
+            composeTestRule.onNodeWithTag("dashboard_weakness_card_0").assertIsDisplayed()
+        }
+
+        // Switch back to Strengths filter
+        composeTestRule.onNodeWithTag("score_dashboard_lazy_list")
+            .performScrollToNode(hasTestTag("strengths_weaknesses_chart_card"))
+        composeTestRule.onNodeWithTag("dashboard_filter_strengths").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        if (analysis.strengths.isNotEmpty()) {
+            composeTestRule.onNodeWithTag("score_dashboard_lazy_list")
+                .performScrollToNode(hasTestTag("dashboard_strength_card_0"))
+            composeTestRule.onNodeWithTag("dashboard_strength_card_0").assertIsDisplayed()
+        }
+
+        // Scroll to bottom action buttons & verify callbacks
+        composeTestRule.onNodeWithTag("score_dashboard_lazy_list")
+            .performScrollToNode(hasTestTag("dashboard_cta_improvements"))
+        composeTestRule.onNodeWithTag("dashboard_cta_improvements").performClick()
+        composeTestRule.onNodeWithTag("dashboard_cta_skill_gaps").performClick()
+        composeTestRule.onNodeWithTag("score_dashboard_back_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertTrue(improvementsOpened)
+        assertTrue(skillGapsOpened)
+        assertTrue(backPressed)
+    }
+
+    @Test
+    fun `scoreDashboardScreen preview mode switches samples and triggers AI scan`() {
+        val samples = SampleResumeData.samples
+        var selectedIdx by mutableStateOf(0)
+        var runAiCount = 0
+
+        composeTestRule.setContent {
+            val activeSample = samples[selectedIdx]
+            val previewResult = RoleResumeAnalyzerEngine.analyzeResumeLocally(
+                resumeText = activeSample.resumeText,
+                targetRoleHint = activeSample.targetRole,
+                experienceLevelHint = activeSample.experienceLevel
+            )
+            MaterialTheme {
+                ScoreDashboardScreenContent(
+                    result = previewResult,
+                    sourceLabel = "Interactive Sample Preview",
+                    isPreviewMode = true,
+                    sampleOptions = samples,
+                    selectedSampleIndex = selectedIdx,
+                    onSelectSample = { selectedIdx = it },
+                    onRunFullAiAnalysis = { runAiCount++ },
+                    onBack = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("dashboard_run_ai_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("dashboard_sample_chip_1").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(1, selectedIdx)
+        composeTestRule.onNodeWithText("${samples[1].candidateName} • ${samples[1].targetRole}").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("dashboard_run_ai_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, runAiCount)
+    }
+
+    @Test
+    fun `estimateRealtimeMarketSalaryWithGemini validates blank role and propagates errors without mock fallback`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = ResumeRepository(context)
+
+        val blankRoleResult = repo.estimateRealtimeMarketSalaryWithGemini(
+            role = "   ",
+            experienceLevel = "Senior (6-8 Yrs)"
+        )
+        assertTrue(blankRoleResult.isFailure)
+        assertTrue(
+            blankRoleResult.exceptionOrNull()?.message.orEmpty()
+                .contains("target job role", ignoreCase = true)
+        )
+
+        val uninitializedResult = repo.estimateRealtimeMarketSalaryWithGemini(
+            role = "Staff Android Engineer",
+            experienceLevel = "Lead / Principal (9+ Yrs)",
+            skills = listOf("Kotlin", "Jetpack Compose")
+        )
+        assertTrue(
+            "Should transparently propagate Firebase/network failure instead of silent mock fallback",
+            uninitializedResult.isFailure
+        )
+    }
+
+    @Test
+    fun `salaryEstimatorContent captures role and experience level renders Gemini market trends and handles error retry`() {
+        var uiState by mutableStateOf<SalaryEstimatorUiState>(SalaryEstimatorUiState.Idle)
+        var capturedRole = ""
+        var capturedExperience = ""
+        var queryCount = 0
+
+        val geminiEstimate = SalaryEstimation(
+            currency = "USD",
+            minSalary = 152000,
+            percentile25Salary = 168000,
+            medianSalary = 186000,
+            percentile75Salary = 208000,
+            maxSalary = 234000,
+            demandLevel = "Very High Demand",
+            yoyTrendPercent = "+7.2% YoY",
+            topPayingSkills = listOf("Kotlin Multiplatform", "On-Device AI", "Jetpack Compose"),
+            salaryBoostPotential = "+$22k-$34k with Gemini / ML integration experience",
+            marketInsight = "Senior mobile roles with generative AI integration continue to command top-quartile compensation across 2026 remote bands.",
+            marketTrendDrivers = listOf(
+                "2026 Enterprise AI-enabled mobile product adoption (+18% postings)",
+                "Shift toward consolidated full-lifecycle Kotlin engineers"
+            ),
+            dataTimestampLabel = "2026 Live Gemini Market Estimate"
+        )
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                androidx.compose.foundation.layout.Column(
+                    modifier = androidx.compose.foundation.rememberScrollState().let {
+                        androidx.compose.ui.Modifier.verticalScroll(it)
+                    }
+                ) {
+                    SalaryEstimatorContent(
+                        role = "Software Engineer",
+                        experienceLevel = "Mid Level (3-5 Yrs)",
+                        location = "United States (Remote)",
+                        jobTitles = emptyList(),
+                        skills = listOf("Kotlin", "Jetpack Compose"),
+                        salaryResult = null,
+                        sourceBadge = null,
+                        isLoading = uiState is SalaryEstimatorUiState.Loading,
+                        uiState = uiState,
+                        onSyncFromResume = {},
+                        onAddSkill = {},
+                        onRemoveSkill = {},
+                        onQueryGeminiSalary = { role, exp, _, _, _ ->
+                            capturedRole = role
+                            capturedExperience = exp
+                            queryCount++
+                        },
+                        onQueryExternalSalaryApi = { _, _, _, _, _ -> }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("salary_estimator_idle_card").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("salary_role_input").performScrollTo().performTextReplacement("Staff Android Engineer")
+        composeTestRule.onNodeWithTag("salary_experience_chip_2").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Staff Android Engineer", capturedRole)
+        assertEquals("Senior (6-8 Yrs)", capturedExperience)
+
+        composeTestRule.onNodeWithTag("query_salary_ai_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(2, queryCount)
+
+        // Loading state
+        uiState = SalaryEstimatorUiState.Loading
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("salary_estimator_loading_card").performScrollTo().assertIsDisplayed()
+
+        // Success state with real-time market trends & percentiles
+        uiState = SalaryEstimatorUiState.Success(
+            estimate = geminiEstimate,
+            sourceBadge = "Gemini AI 2026 Market • United States (Remote)"
+        )
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("salary_result_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_yoy_trend_badge").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("+7.2% YoY").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_percentiles_row").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_market_trend_drivers").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_trend_chart_card").performScrollTo().assertIsDisplayed()
+
+        // Error state + retry trigger
+        uiState = SalaryEstimatorUiState.Error("App Check verification failed.")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("salary_estimator_error_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_estimator_retry_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(3, queryCount)
+    }
+
+    @Test
+    fun `room database persists historical resume scores and salary estimates over time`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, ResumeDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val dao = db.resumeDao()
+            val oldAnalysis = RoleResumeAnalyzerEngine.analyzeResumeLocally(
+                resumeText = SampleResumeData.samples[0].resumeText,
+                targetRoleHint = "Android Engineer",
+                experienceLevelHint = "Mid Level (3-5 Yrs)"
+            ).copy(id = "score-1", overallScore = 71, timestamp = 1_700_000_000_000L)
+            val newAnalysis = oldAnalysis.copy(
+                id = "score-2",
+                overallScore = 88,
+                timestamp = 1_710_000_000_000L
+            )
+
+            dao.insertAnalysis(
+                ResumeEntity(
+                    id = oldAnalysis.id,
+                    candidateName = oldAnalysis.candidateName,
+                    targetRole = oldAnalysis.targetRole,
+                    overallScore = oldAnalysis.overallScore,
+                    scoreGrade = oldAnalysis.scoreGrade,
+                    scoreExplanation = oldAnalysis.scoreExplanation,
+                    keywordRelevanceScore = oldAnalysis.scoreBreakdown.keywordRelevanceScore,
+                    impactMetricsScore = oldAnalysis.scoreBreakdown.impactMetricsScore,
+                    clarityLengthScore = oldAnalysis.scoreBreakdown.clarityLengthScore,
+                    formattingStructureScore = oldAnalysis.scoreBreakdown.formattingStructureScore,
+                    medianSalaryEstimate = 150000,
+                    jobOpportunityRate = oldAnalysis.jobOpportunityRate,
+                    jobOpportunitySummary = oldAnalysis.jobOpportunitySummary,
+                    fullResultJson = "{}",
+                    timestamp = oldAnalysis.timestamp
+                )
+            )
+            dao.insertAnalysis(
+                ResumeEntity(
+                    id = newAnalysis.id,
+                    candidateName = newAnalysis.candidateName,
+                    targetRole = newAnalysis.targetRole,
+                    overallScore = newAnalysis.overallScore,
+                    scoreGrade = newAnalysis.scoreGrade,
+                    scoreExplanation = newAnalysis.scoreExplanation,
+                    keywordRelevanceScore = newAnalysis.scoreBreakdown.keywordRelevanceScore,
+                    impactMetricsScore = newAnalysis.scoreBreakdown.impactMetricsScore,
+                    clarityLengthScore = newAnalysis.scoreBreakdown.clarityLengthScore,
+                    formattingStructureScore = newAnalysis.scoreBreakdown.formattingStructureScore,
+                    medianSalaryEstimate = 192000,
+                    jobOpportunityRate = newAnalysis.jobOpportunityRate,
+                    jobOpportunitySummary = newAnalysis.jobOpportunitySummary,
+                    fullResultJson = "{}",
+                    timestamp = newAnalysis.timestamp
+                )
+            )
+
+            dao.insertSalaryEstimate(
+                SalaryEstimateEntity(
+                    id = "sal-1",
+                    targetRole = "Android Engineer",
+                    experienceLevel = "Mid Level (3-5 Yrs)",
+                    location = "United States (Remote)",
+                    minSalary = 125000,
+                    percentile25Salary = 136000,
+                    medianSalary = 150000,
+                    percentile75Salary = 165000,
+                    maxSalary = 180000,
+                    demandLevel = "High Demand",
+                    yoyTrendPercent = "+5.4% YoY",
+                    sourceBadge = "External Salary API",
+                    timestamp = 1_700_000_000_000L
+                )
+            )
+            dao.insertSalaryEstimate(
+                SalaryEstimateEntity(
+                    id = "sal-2",
+                    targetRole = "Senior Android Engineer",
+                    experienceLevel = "Senior (6-8 Yrs)",
+                    location = "San Francisco, CA",
+                    minSalary = 158000,
+                    percentile25Salary = 172000,
+                    medianSalary = 192000,
+                    percentile75Salary = 212000,
+                    maxSalary = 238000,
+                    demandLevel = "Very High Demand",
+                    yoyTrendPercent = "+7.8% YoY",
+                    sourceBadge = "Gemini AI 2026 Market",
+                    timestamp = 1_710_000_000_000L
+                )
+            )
+
+            val savedScores = dao.getAllAnalyses().first()
+            val savedSalaries = dao.getAllSalaryEstimates().first()
+            assertEquals(2, savedScores.size)
+            assertEquals("score-2", savedScores.first().id)
+            assertEquals(2, savedSalaries.size)
+            assertEquals("sal-2", savedSalaries.first().id)
+            assertEquals(192000, savedSalaries.first().medianSalary)
+
+            dao.deleteSalaryEstimate("sal-1")
+            assertEquals(1, dao.getAllSalaryEstimates().first().size)
+
+            dao.clearSalaryEstimates()
+            assertTrue(dao.getAllSalaryEstimates().first().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `careerProgressTrackerCard renders historical score and salary deltas and handles actions`() {
+        val sampleAnalysisOld = RoleResumeAnalyzerEngine.analyzeResumeLocally(
+            resumeText = SampleResumeData.samples[0].resumeText,
+            targetRoleHint = "Android Engineer",
+            experienceLevelHint = "Mid Level (3-5 Yrs)"
+        ).copy(id = "a1", overallScore = 72, timestamp = 1_700_000_000_000L)
+        val sampleAnalysisNew = sampleAnalysisOld.copy(
+            id = "a2",
+            overallScore = 88,
+            timestamp = 1_710_000_000_000L
+        )
+
+        val salaryOld = SalaryEstimateRecord(
+            id = "s1",
+            targetRole = "Android Engineer",
+            experienceLevel = "Mid Level (3-5 Yrs)",
+            location = "United States (Remote)",
+            minSalary = 120000,
+            medianSalary = 150000,
+            maxSalary = 175000,
+            timestamp = 1_700_000_000_000L
+        )
+        val salaryNew = SalaryEstimateRecord(
+            id = "s2",
+            targetRole = "Senior Android Engineer",
+            experienceLevel = "Senior (6-8 Yrs)",
+            location = "San Francisco, CA",
+            minSalary = 160000,
+            medianSalary = 192000,
+            maxSalary = 230000,
+            timestamp = 1_710_000_000_000L
+        )
+
+        var deletedId = ""
+        var selectedRole = ""
+        var cleared = false
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                androidx.compose.foundation.layout.Column(
+                    modifier = androidx.compose.foundation.rememberScrollState().let {
+                        androidx.compose.ui.Modifier.verticalScroll(it)
+                    }
+                ) {
+                    CareerProgressTrackerCard(
+                        analyses = listOf(sampleAnalysisNew, sampleAnalysisOld),
+                        salaryHistory = listOf(salaryNew, salaryOld),
+                        onDeleteSalaryRecord = { deletedId = it },
+                        onClearSalaryHistory = { cleared = true },
+                        onSelectSalaryRecord = { selectedRole = it.targetRole }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("career_progress_tracker_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("progress_score_kpi").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("88%").assertIsDisplayed()
+        composeTestRule.onNodeWithText("+16 pts").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("progress_salary_kpi").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("$192k").assertIsDisplayed()
+        composeTestRule.onNodeWithText("+$42k").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("career_score_history_canvas").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("career_salary_history_canvas").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("salary_history_row_0").performScrollTo().performClick()
+        assertEquals("Senior Android Engineer", selectedRole)
+
+        composeTestRule.onNodeWithTag("delete_salary_record_1").performScrollTo().performClick()
+        assertEquals("s1", deletedId)
+
+        composeTestRule.onNodeWithTag("clear_salary_history_button").performScrollTo().performClick()
+        assertTrue(cleared)
+    }
+
+    @Test
+    fun `jobSearchApiService strictly filters postings by chosen role without leaking unrelated roles`() {
+        val mixedArbeitnowJson = """
+            {
+              "data": [
+                {
+                  "slug": "job-1",
+                  "title": "Executive Pastry Chef",
+                  "company_name": "Bakery Co",
+                  "location": "Berlin",
+                  "remote": false,
+                  "url": "https://example.com/chef",
+                  "tags": ["Culinary"],
+                  "description": "Manage pastry kitchen and daily bread menu."
+                },
+                {
+                  "slug": "job-2",
+                  "title": "Senior Android Engineer (Kotlin)",
+                  "company_name": "MobileLabs",
+                  "location": "Remote",
+                  "remote": true,
+                  "url": "https://example.com/android",
+                  "tags": ["Kotlin", "Android", "Jetpack Compose"],
+                  "description": "Build offline-first Android apps with Kotlin, Room, and Jetpack Compose."
+                },
+                {
+                  "slug": "job-3",
+                  "title": "Growth Marketing Manager",
+                  "company_name": "SaaSBoost",
+                  "location": "New York",
+                  "remote": true,
+                  "url": "https://example.com/marketing",
+                  "tags": ["Marketing", "SEO", "CRM"],
+                  "description": "Drive lifecycle growth marketing, paid acquisition, and SEO experiments."
+                },
+                {
+                  "slug": "job-4",
+                  "title": "Principal Product Manager",
+                  "company_name": "CloudCore",
+                  "location": "Remote",
+                  "remote": true,
+                  "url": "https://example.com/pm",
+                  "tags": ["Product Management", "Roadmap"],
+                  "description": "Own B2B SaaS product strategy and roadmap."
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val androidJobs = JobSearchApiService.parseArbeitnowJson(
+            rawJson = mixedArbeitnowJson,
+            candidateSkills = listOf("Kotlin", "Jetpack Compose"),
+            searchTerm = "Senior Android Engineer"
+        )
+        assertEquals(1, androidJobs.size)
+        assertEquals("Senior Android Engineer (Kotlin)", androidJobs.first().title)
+
+        val marketingJobs = JobSearchApiService.parseArbeitnowJson(
+            rawJson = mixedArbeitnowJson,
+            candidateSkills = listOf("SEO", "CRM"),
+            searchTerm = "Growth Marketing Manager"
+        )
+        assertEquals(1, marketingJobs.size)
+        assertEquals("Growth Marketing Manager", marketingJobs.first().title)
+
+        val pmJobs = JobSearchApiService.parseArbeitnowJson(
+            rawJson = mixedArbeitnowJson,
+            candidateSkills = listOf("Roadmap", "SQL"),
+            searchTerm = "Product Manager"
+        )
+        assertEquals(1, pmJobs.size)
+        assertEquals("Principal Product Manager", pmJobs.first().title)
+
+        val simplified = JobSearchApiService.buildSimplifiedRoleQuery("Senior Android Engineer")
+        assertEquals("android engineer", simplified)
+    }
+
+    @Test
+    fun `skillMatchedJobsContent updates selected target job role when role chip tapped`() {
+        var selectedRole = ""
+        var searchedQuery = ""
+        composeTestRule.setContent {
+            MaterialTheme {
+                SkillMatchedJobsContent(
+                    parsedSkills = listOf("Kotlin", "SQL"),
+                    initialQuery = "Android Engineer",
+                    jobs = emptyList(),
+                    isLoading = false,
+                    errorMessage = null,
+                    roleOptions = listOf("Android Engineer", "Product Manager", "Growth Marketing"),
+                    onSelectRole = {
+                        selectedRole = it
+                        searchedQuery = it
+                    },
+                    onSearchBySkills = { q, _ -> searchedQuery = q },
+                    onApplyJob = {},
+                    onCompareGap = {},
+                    onTrackJob = {},
+                    onBack = {}
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("skill_jobs_role_chip_1").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Product Manager", selectedRole)
+        assertEquals("Product Manager", searchedQuery)
+    }
+
+    @Test
+    fun `personalizedJobDiscovery builds skill and experience prompt parses schema json and calibrates seniority`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repository = ResumeRepository(context)
+
+        val juniorPrompt = repository.buildPersonalizedJobDiscoveryPrompt(
+            resumeText = "Built small REST services in Python and SQL during internship.",
+            targetRole = "Backend Engineer",
+            resumeSkills = listOf("Python", "SQL", "FastAPI"),
+            experienceLevel = "Entry Level (0-2 Yrs)"
+        )
+        val leadPrompt = repository.buildPersonalizedJobDiscoveryPrompt(
+            resumeText = "Architected high-throughput Kubernetes and Go microservices for 10M users.",
+            targetRole = "Backend Engineer",
+            resumeSkills = listOf("Go", "Kubernetes", "Terraform", "gRPC"),
+            experienceLevel = "Staff / Lead (9+ Yrs)"
+        )
+
+        assertTrue(juniorPrompt.contains("Entry Level (0-2 Yrs)"))
+        assertTrue(juniorPrompt.contains("Python, SQL, FastAPI"))
+        assertTrue(leadPrompt.contains("Staff / Lead (9+ Yrs)"))
+        assertTrue(leadPrompt.contains("Go, Kubernetes, Terraform, gRPC"))
+        assertFalse(juniorPrompt == leadPrompt)
+
+        val schemaJson = """
+            {
+              "jobs": [
+                {
+                  "jobTitle": "Staff Android Platform Engineer",
+                  "companyName": "Stripe",
+                  "location": "Remote (US)",
+                  "salaryEstimate": "${'$'}215k - ${'$'}265k",
+                  "matchRate": 94,
+                  "experienceLevelFit": "Staff / Lead (9+ Yrs)",
+                  "matchReason": "Strong overlap with your Kotlin, Jetpack Compose, and multi-module architecture background.",
+                  "keySkills": ["Kotlin", "Jetpack Compose", "Coroutines"],
+                  "missingSkillsToBridge": ["Bazel", "GraphQL Federation"],
+                  "applySearchQuery": "Stripe careers Staff Android Platform Engineer"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedJobs = repository.parseJobDiscoveryJson(
+            rawJson = schemaJson,
+            targetRole = "Android Engineer",
+            experienceLevel = "Staff / Lead (9+ Yrs)",
+            userSkills = listOf("Kotlin", "Jetpack Compose", "Coroutines")
+        )
+        assertEquals(1, parsedJobs.size)
+        val parsed = parsedJobs.first()
+        assertEquals("Staff Android Platform Engineer", parsed.jobTitle)
+        assertEquals("Stripe", parsed.companyName)
+        assertEquals("Staff / Lead (9+ Yrs)", parsed.experienceLevelFit)
+        assertEquals(listOf("Kotlin", "Jetpack Compose", "Coroutines"), parsed.keySkills)
+        assertEquals(listOf("Bazel", "GraphQL Federation"), parsed.missingSkillsToBridge)
+
+        val emptyValidation = runBlocking {
+            repository.discoverPersonalizedJobsWithGemini(
+                resumeText = "",
+                targetRole = "",
+                resumeSkills = emptyList(),
+                experienceLevel = ""
+            )
+        }
+        assertTrue("Blank inputs should fail cleanly without fake fallback", emptyValidation.isFailure)
+
+        val entryJobs = RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(
+            resumeText = "Android Kotlin developer",
+            targetRole = "Android Engineer",
+            resumeSkills = listOf("Kotlin", "Jetpack Compose"),
+            experienceLevel = "Entry Level (0-2 Yrs)"
+        )
+        val staffJobs = RoleResumeAnalyzerEngine.getRoleMatchedJobOpportunities(
+            resumeText = "Android Kotlin developer",
+            targetRole = "Android Engineer",
+            resumeSkills = listOf("Kotlin", "Jetpack Compose", "Coroutines", "Hilt"),
+            experienceLevel = "Staff / Lead (9+ Yrs)"
+        )
+        assertTrue(entryJobs.isNotEmpty() && staffJobs.isNotEmpty())
+        assertTrue(entryJobs.first().jobTitle.contains("Associate", ignoreCase = true) || entryJobs.first().experienceLevelFit.contains("Entry"))
+        assertTrue(staffJobs.first().jobTitle.contains("Staff", ignoreCase = true) || staffJobs.first().jobTitle.contains("Lead", ignoreCase = true))
+        assertTrue(entryJobs.first().salaryEstimate != staffJobs.first().salaryEstimate)
+    }
+
+    @Test
+    fun `jobDiscoverySection displays experience fit skills bridge chips error retry and refreshes`() {
+        var refreshClicks = 0
+        var fallbackClicks = 0
+        val sampleJobs = listOf(
+            JobOpportunity(
+                jobTitle = "Senior Android Engineer",
+                companyName = "Block",
+                location = "Remote (US)",
+                salaryEstimate = "${'$'}180k - ${'$'}225k",
+                matchRate = 91,
+                matchReason = "Matched your Kotlin & Compose skills for a Senior (6-8 Yrs) scope.",
+                keySkills = listOf("Kotlin", "Jetpack Compose"),
+                applySearchQuery = "Block careers Senior Android Engineer",
+                experienceLevelFit = "Senior (6-8 Yrs)",
+                missingSkillsToBridge = listOf("Bazel")
+            )
+        )
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                androidx.compose.foundation.layout.Column(
+                    modifier = androidx.compose.foundation.rememberScrollState().let {
+                        androidx.compose.ui.Modifier.verticalScroll(it)
+                    }
+                ) {
+                    JobDiscoverySection(
+                        jobs = sampleJobs,
+                        onTrackJob = {},
+                        experienceLevel = "Senior (6-8 Yrs)",
+                        candidateSkills = listOf("Kotlin", "Jetpack Compose", "Coroutines"),
+                        sourceBadge = "Gemini AI • Senior (6-8 Yrs)",
+                        isLoading = false,
+                        errorMessage = "Transient network notice",
+                        onRefreshWithGemini = { refreshClicks++ },
+                        onLoadOfflineFallback = { fallbackClicks++ }
+                    )
+                }
+            }
+        }
+
+        composeTestRule.onNodeWithTag("job_discovery_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("job_discovery_profile_context").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Level: Senior (6-8 Yrs)").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("job_discovery_error").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("retry_job_discovery_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("offline_fallback_job_discovery_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("refresh_job_discovery_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(2, refreshClicks)
+        assertEquals(1, fallbackClicks)
+
+        composeTestRule.onNodeWithTag("job_card_1").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("job_experience_fit_1").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Stretch: Bazel").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `jobFilterMatcher accurately filters workplace salary band and job type for internal and external jobs`() {
+        val aiJobs = listOf(
+            JobOpportunity(
+                jobTitle = "Senior Android Engineer",
+                companyName = "Stripe",
+                location = "Remote (US)",
+                salaryEstimate = "${'$'}165k - ${'$'}205k",
+                matchRate = 92,
+                matchReason = "Strong Kotlin match",
+                keySkills = listOf("Kotlin", "Compose"),
+                applySearchQuery = "Stripe Android",
+                jobType = "Full-time",
+                workplaceMode = "Remote"
+            ),
+            JobOpportunity(
+                jobTitle = "Android Platform Consultant (Contract)",
+                companyName = "Brex",
+                location = "New York, NY (Hybrid)",
+                salaryEstimate = "${'$'}140k - ${'$'}170k",
+                matchRate = 86,
+                matchReason = "Hybrid fintech mobile role",
+                keySkills = listOf("Kotlin", "Gradle"),
+                applySearchQuery = "Brex Android contract",
+                jobType = "Contract",
+                workplaceMode = "Hybrid"
+            ),
+            JobOpportunity(
+                jobTitle = "Mobile Engineering Intern",
+                companyName = "Adobe",
+                location = "San Jose, CA",
+                salaryEstimate = "${'$'}70k - ${'$'}90k",
+                matchRate = 79,
+                matchReason = "Campus internship",
+                keySkills = listOf("Kotlin"),
+                applySearchQuery = "Adobe Mobile Intern",
+                jobType = "Internship",
+                workplaceMode = "On-site"
+            )
+        )
+
+        val remoteOnly = JobFilterMatcher.filterJobOpportunities(
+            aiJobs,
+            JobDiscoveryFilterState(workplace = WorkplaceFilter.REMOTE)
+        )
+        assertEquals(1, remoteOnly.size)
+        assertEquals("Stripe", remoteOnly.first().companyName)
+
+        val hybridContract = JobFilterMatcher.filterJobOpportunities(
+            aiJobs,
+            JobDiscoveryFilterState(
+                workplace = WorkplaceFilter.HYBRID,
+                jobType = JobTypeFilter.CONTRACT
+            )
+        )
+        assertEquals(1, hybridContract.size)
+        assertEquals("Brex", hybridContract.first().companyName)
+
+        val onsiteUnder100k = JobFilterMatcher.filterJobOpportunities(
+            aiJobs,
+            JobDiscoveryFilterState(
+                workplace = WorkplaceFilter.ONSITE,
+                salaryRange = SalaryRangeFilter.UP_TO_100K,
+                jobType = JobTypeFilter.INTERNSHIP
+            )
+        )
+        assertEquals(1, onsiteUnder100k.size)
+        assertEquals("Adobe", onsiteUnder100k.first().companyName)
+
+        val externalJobs = listOf(
+            ExternalJobPosting(
+                id = "ext-1",
+                title = "Staff ML Engineer",
+                companyName = "Anthropic",
+                location = "San Francisco, CA (On-site)",
+                salary = "${'$'}220k - ${'$'}280k",
+                url = "https://example.com/1",
+                jobType = "Full-time",
+                matchPercent = 90
+            ),
+            ExternalJobPosting(
+                id = "ext-2",
+                title = "Part-time Data Tutor",
+                companyName = "Coursera",
+                location = "Remote (Anywhere)",
+                salary = "${'$'}65k - ${'$'}85k",
+                url = "https://example.com/2",
+                jobType = "Part-time",
+                matchPercent = 74
+            )
+        )
+        val above200Onsite = JobFilterMatcher.filterExternalJobs(
+            externalJobs,
+            JobDiscoveryFilterState(
+                workplace = WorkplaceFilter.ONSITE,
+                salaryRange = SalaryRangeFilter.ABOVE_200K,
+                jobType = JobTypeFilter.FULL_TIME
+            )
+        )
+        assertEquals(1, above200Onsite.size)
+        assertEquals("Anthropic", above200Onsite.first().companyName)
+    }
+
+    @Test
+    fun `jobDiscoveryGeminiPrompt includes active filter preferences and parses workplaceMode and jobType`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repository = ResumeRepository(context)
+
+        val filters = JobDiscoveryFilterState(
+            workplace = WorkplaceFilter.REMOTE,
+            salaryRange = SalaryRangeFilter.RANGE_150K_200K,
+            jobType = JobTypeFilter.CONTRACT
+        )
+        val prompt = repository.buildPersonalizedJobDiscoveryPrompt(
+            resumeText = "Senior Kotlin & Jetpack Compose engineer with 7 years building Android apps.",
+            targetRole = "Senior Android Engineer",
+            resumeSkills = listOf("Kotlin", "Jetpack Compose", "Coroutines"),
+            experienceLevel = "Senior (6-8 Yrs)",
+            filterPreferences = filters
+        )
+
+        assertTrue(prompt.contains("Remote"))
+        assertTrue(prompt.contains("${'$'}150k - ${'$'}200k"))
+        assertTrue(prompt.contains("Contract"))
+
+        val json = """
+            {
+              "jobs": [
+                {
+                  "jobTitle": "Senior Android Engineer (Contract)",
+                  "companyName": "Coinbase",
+                  "location": "Remote (US)",
+                  "workplaceMode": "Remote",
+                  "jobType": "Contract",
+                  "salaryEstimate": "${'$'}165k - ${'$'}190k",
+                  "matchRate": 92,
+                  "experienceLevelFit": "Senior (6-8 Yrs)",
+                  "matchReason": "Matches Kotlin and Compose background cleanly.",
+                  "keySkills": ["Kotlin", "Jetpack Compose"],
+                  "missingSkillsToBridge": ["GraphQL"],
+                  "applySearchQuery": "Coinbase Senior Android Contract"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = repository.parseJobDiscoveryJson(
+            rawJson = json,
+            targetRole = "Android Engineer",
+            experienceLevel = "Senior (6-8 Yrs)",
+            userSkills = listOf("Kotlin", "Jetpack Compose")
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("Remote", parsed.first().workplaceMode)
+        assertEquals("Contract", parsed.first().jobType)
+    }
+
+    @Test
+    fun `skillMatchedJobsContent filters live by remote salary range and job type and resets cleanly`() {
+        val sampleExternalJobs = listOf(
+            ExternalJobPosting(
+                id = "job-remote-contract",
+                title = "Kotlin Android Contractor",
+                companyName = "Block",
+                location = "Remote (US)",
+                salary = "${'$'}160k - ${'$'}190k",
+                url = "https://example.com/block",
+                jobType = "Contract",
+                matchPercent = 91
+            ),
+            ExternalJobPosting(
+                id = "job-onsite-fulltime",
+                title = "Staff Android Engineer",
+                companyName = "Google",
+                location = "Mountain View, CA",
+                salary = "${'$'}225k - ${'$'}275k",
+                url = "https://example.com/google",
+                jobType = "Full-time",
+                matchPercent = 88
+            )
+        )
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                SkillMatchedJobsContent(
+                    parsedSkills = listOf("Kotlin", "Jetpack Compose"),
+                    initialQuery = "Android Engineer",
+                    jobs = sampleExternalJobs,
+                    isLoading = false,
+                    errorMessage = null,
+                    onSearchBySkills = { _, _ -> },
+                    onApplyJob = {},
+                    onCompareGap = {},
+                    onTrackJob = {},
+                    onBack = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("job_discovery_filter_bar").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("job_filter_results_count").assertIsDisplayed()
+        assertEquals(1, composeTestRule.onAllNodesWithText("2 / 2").fetchSemanticsNodes().size)
+
+        // Filter to Remote -> shows only Block
+        composeTestRule.onNodeWithTag("filter_workplace_remote").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, composeTestRule.onAllNodesWithText("1 / 2").fetchSemanticsNodes().size)
+        composeTestRule.onNodeWithTag("parsed_skill_jobs_lazy_column")
+            .performScrollToNode(hasText("Kotlin Android Contractor"))
+        assertEquals(1, composeTestRule.onAllNodesWithText("Kotlin Android Contractor").fetchSemanticsNodes().size)
+        assertEquals(0, composeTestRule.onAllNodesWithText("Staff Android Engineer").fetchSemanticsNodes().size)
+
+        // Narrow further with Contract & $150k - $200k -> still matches Block
+        composeTestRule.onNodeWithTag("parsed_skill_jobs_lazy_column")
+            .performScrollToNode(hasTestTag("job_discovery_filter_bar"))
+        composeTestRule.onNodeWithTag("filter_salary_range_150k_200k").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("filter_jobtype_contract").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, composeTestRule.onAllNodesWithText("1 / 2").fetchSemanticsNodes().size)
+
+        // Narrow to Internship -> shows filtered empty state & Reset Filters button
+        composeTestRule.onNodeWithTag("filter_jobtype_internship").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("parsed_skill_jobs_lazy_column")
+            .performScrollToNode(hasTestTag("skill_jobs_filtered_empty"))
+        composeTestRule.onNodeWithTag("skill_jobs_filtered_empty").assertIsDisplayed()
+
+        // Reset restores all jobs
+        composeTestRule.onNodeWithTag("skill_jobs_reset_filters_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, composeTestRule.onAllNodesWithText("2 / 2").fetchSemanticsNodes().size)
+        composeTestRule.onNodeWithTag("parsed_skill_jobs_lazy_column")
+            .performScrollToNode(hasText("Staff Android Engineer"))
+        assertEquals(1, composeTestRule.onAllNodesWithText("Staff Android Engineer").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun `resumeSkillGapSync identifies missing resume skills and recommends targeted bridge courses`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repository = ResumeRepository(context)
+        val viewModel = ResumeViewModel(repository)
+
+        val sampleResume = """
+            Jordan Lee - Software Engineer
+            Summary: Built data ingestion scripts using Python and SQL for internal analytics dashboards.
+            Skills: Python, SQL, Git
+        """.trimIndent()
+
+        // Test ViewModel syncSkillGapsAndCoursesFromResume derives missing skills & course list
+        viewModel.updateResumeText(sampleResume)
+        viewModel.syncSkillGapsAndCoursesFromResume(
+            resumeText = sampleResume,
+            targetRole = "AI / ML Engineer"
+        )
+        val detectedGaps = viewModel.gapMissingSkills.value
+        val suggestedCourses = viewModel.recommendedCourses.value
+
+        assertTrue("Expected missing AI/ML skills to be detected from resume", detectedGaps.isNotEmpty())
+        assertTrue(
+            "Expected PyTorch, Transformers, or LLM gap for Python/SQL-only resume targeting AI/ML",
+            detectedGaps.any {
+                it.contains("PyTorch", true) || it.contains("LLM", true) || it.contains("RAG", true)
+            }
+        )
+        assertTrue("Expected bridge courses to be populated", suggestedCourses.isNotEmpty())
+
+        // Test repository course fetcher infers gaps from resumeText even when caller passes empty skillGaps
+        val batch = runBlocking {
+            repository.fetchCourseRecommendationsDetailed(
+                targetRole = "Android Engineer",
+                skillGaps = emptyList(),
+                matchedSkills = listOf("Git"),
+                experienceLevel = "Mid Level",
+                resumeText = "Java developer building backend tools with SQL and Git."
+            )
+        }
+        assertTrue(batch.courses.isNotEmpty())
+    }
+
+    @Test
+    fun `groundedSalaryDashboardPromptAndParser include resume context recommended roles and grounding attribution`() {
+        val prompt = ResumeRepository.buildGroundedSalaryDashboardPrompt(
+            role = "Senior Android Engineer",
+            experienceLevel = "Senior (6-8 yrs)",
+            skills = listOf("Kotlin", "Jetpack Compose", "Coroutines", "GraphQL"),
+            recommendedRoles = listOf("Staff Android Engineer", "Mobile Architect"),
+            resumeJobTitles = listOf("Android Lead", "Mobile Software Engineer"),
+            resumeTextSnippet = "Led Jetpack Compose migration and offline-first Room architecture across 2M+ DAU.",
+            location = "San Francisco, CA"
+        )
+
+        assertTrue(prompt.contains("Senior Android Engineer"))
+        assertTrue(prompt.contains("Staff Android Engineer"))
+        assertTrue(prompt.contains("Mobile Architect"))
+        assertTrue(prompt.contains("Kotlin"))
+        assertTrue(prompt.contains("San Francisco, CA"))
+        assertTrue(prompt.contains("Google Search"))
+
+        val wrappedGeminiOutput = """
+            Here is the live grounded analysis:
+            ```json
+            {
+              "currency": "USD",
+              "minSalary": 162000,
+              "percentile25Salary": 180000,
+              "medianSalary": 205000,
+              "percentile75Salary": 232000,
+              "maxSalary": 258000,
+              "demandLevel": "Very High Demand",
+              "yoyTrendPercent": "+6.4% YoY",
+              "resumeSkillFitScore": 91,
+              "topPayingSkills": ["Jetpack Compose", "Kotlin Multiplatform", "Modularization"],
+              "salaryBoostPotential": "+$24k by adding Kotlin Multiplatform & CI/CD benchmarks",
+              "marketInsight": "San Francisco senior Android pay remains resilient driven by Compose & AI integrations.",
+              "marketTrendDrivers": [
+                "Live market demand for Jetpack Compose & on-device AI SDKs",
+                "Bay Area senior mobile bands expanded +6.4% YoY"
+              ],
+              "roleBenchmarks": [
+                {
+                  "roleTitle": "Senior Android Engineer",
+                  "matchScore": 91,
+                  "minSalary": 162000,
+                  "medianSalary": 205000,
+                  "maxSalary": 258000,
+                  "yoyTrendPercent": "+6.4% YoY",
+                  "demandLevel": "Very High Demand",
+                  "matchedSkills": ["Kotlin", "Jetpack Compose"],
+                  "premiumSkillsToAdd": ["KMP"],
+                  "compensationSummary": "Strong alignment with core Android UI & architecture stack."
+                }
+              ]
+            }
+            ```
+        """.trimIndent()
+
+        val parsed = ResumeRepository.parseGroundedSalaryDashboardResponse(
+            rawText = wrappedGeminiOutput,
+            role = "Senior Android Engineer",
+            experienceLevel = "Senior (6-8 yrs)",
+            skills = listOf("Kotlin", "Jetpack Compose", "Coroutines", "GraphQL"),
+            recommendedRoles = listOf("Staff Android Engineer", "Mobile Architect"),
+            resumeTextSnippet = "Led Jetpack Compose migration",
+            resumeJobTitles = listOf("Android Lead"),
+            location = "San Francisco, CA",
+            webSearchQueries = listOf("Senior Android Engineer salary San Francisco 2026"),
+            groundingSources = listOf(
+                GroundingSource(
+                    title = "Levels.fyi Android Compensation",
+                    uri = "https://www.levels.fyi/t/software-engineer/focus/mobile",
+                    domain = "levels.fyi"
+                )
+            ),
+            searchEntryPointHtml = ""
+        )
+
+        assertEquals("gemini-4-hydrogen", parsed.modelUsed)
+        assertTrue(parsed.minSalary <= parsed.percentile25Salary)
+        assertTrue(parsed.percentile25Salary <= parsed.medianSalary)
+        assertTrue(parsed.medianSalary <= parsed.percentile75Salary)
+        assertTrue(parsed.percentile75Salary <= parsed.maxSalary)
+        assertEquals(91, parsed.resumeSkillFitScore)
+        assertTrue(parsed.roleBenchmarks.any { it.roleTitle == "Senior Android Engineer" })
+        assertTrue(parsed.roleBenchmarks.any { it.roleTitle == "Staff Android Engineer" })
+        assertEquals(listOf("Senior Android Engineer salary San Francisco 2026"), parsed.webSearchQueries)
+        assertEquals(1, parsed.groundingSources.size)
+        assertEquals("levels.fyi", parsed.groundingSources.first().domain)
+    }
+
+    @Test
+    fun `roleResumeAnalyzerEngine recommends adjacent roles and computes per role salary benchmarks`() {
+        val resume = """
+            Alex Rivera - Senior Backend Engineer
+            Skills: Go, Kubernetes, Terraform, PostgreSQL, gRPC, AWS
+        """.trimIndent()
+        val adjacentRoles = RoleResumeAnalyzerEngine.recommendAdjacentRolesForResume(
+            resumeText = resume,
+            targetRole = "Senior Backend Engineer",
+            resumeJobTitles = listOf("Platform Infrastructure Engineer"),
+            explicitSkills = listOf("Go", "Kubernetes", "Terraform", "AWS")
+        )
+
+        assertTrue(adjacentRoles.isNotEmpty())
+        assertTrue(adjacentRoles.first().equals("Senior Backend Engineer", ignoreCase = true))
+        assertTrue(adjacentRoles.any { it.contains("Platform", ignoreCase = true) })
+
+        val comparisons = RoleResumeAnalyzerEngine.buildRoleSalaryComparisons(
+            role = "Senior Backend Engineer",
+            experienceLevel = "Senior (6-8 yrs)",
+            skills = listOf("Go", "Kubernetes", "Terraform", "AWS"),
+            recommendedRoles = adjacentRoles,
+            resumeText = resume,
+            resumeJobTitles = listOf("Platform Infrastructure Engineer"),
+            location = "Seattle, WA"
+        )
+
+        assertTrue(comparisons.size >= 2)
+        comparisons.forEach { item ->
+            assertTrue(item.minSalary in 30_000..item.medianSalary)
+            assertTrue(item.medianSalary <= item.maxSalary)
+            assertTrue(item.matchScore in 40..99)
+            assertTrue(item.matchedSkills.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun `salaryDashboardScreenContent renders role comparisons chart grounding sources and handles role selection`() {
+        val sampleEstimate = SalaryEstimation(
+            currency = "USD",
+            minSalary = 152000,
+            percentile25Salary = 170000,
+            medianSalary = 194000,
+            percentile75Salary = 218000,
+            maxSalary = 245000,
+            demandLevel = "Very High Demand",
+            yoyTrendPercent = "+7.2% YoY",
+            topPayingSkills = listOf("Kotlin", "Jetpack Compose", "AI SDKs"),
+            salaryBoostPotential = "+$22k by adding Kotlin Multiplatform",
+            marketInsight = "Strong compensation growth across senior mobile product teams.",
+            marketTrendDrivers = listOf(
+                "Compose adoption raised senior mobile medians by 7.2%",
+                "On-device Gemini integration adds 12% offer premium"
+            ),
+            dataTimestampLabel = "2026 Search-Grounded Market Estimate",
+            roleBenchmarks = listOf(
+                RoleSalaryComparisonItem(
+                    roleTitle = "Senior Android Engineer",
+                    matchScore = 90,
+                    minSalary = 152000,
+                    medianSalary = 194000,
+                    maxSalary = 245000,
+                    yoyTrendPercent = "+7.2% YoY",
+                    demandLevel = "Very High Demand",
+                    matchedSkills = listOf("Kotlin", "Jetpack Compose"),
+                    premiumSkillsToAdd = listOf("Kotlin Multiplatform"),
+                    compensationSummary = "Strong resume alignment."
+                ),
+                RoleSalaryComparisonItem(
+                    roleTitle = "Staff Mobile Architect",
+                    matchScore = 78,
+                    minSalary = 185000,
+                    medianSalary = 228000,
+                    maxSalary = 280000,
+                    yoyTrendPercent = "+8.1% YoY",
+                    demandLevel = "High Demand",
+                    matchedSkills = listOf("Kotlin"),
+                    premiumSkillsToAdd = listOf("Cross-Platform Architecture"),
+                    compensationSummary = "High upside with architecture scope."
+                )
+            ),
+            resumeSkillFitScore = 90,
+            recommendedRolesAnalyzed = listOf("Senior Android Engineer", "Staff Mobile Architect"),
+            webSearchQueries = listOf("Senior Android Engineer salary trends 2026"),
+            groundingSources = listOf(
+                GroundingSource(
+                    title = "Bureau of Labor & Tech Salary Index",
+                    uri = "https://example.org/salary-index",
+                    domain = "example.org"
+                )
+            ),
+            searchEntryPointHtml = "",
+            modelUsed = "gemini-4-hydrogen"
+        )
+
+        var selectedRole by mutableStateOf("Senior Android Engineer")
+        var clickedAnalyzeCount = 0
+
+        composeTestRule.setContent {
+            MaterialTheme {
+                SalaryDashboardScreenContent(
+                    estimate = sampleEstimate,
+                    sourceBadge = "Gemini 4 Hydrogen • Search Grounded • Seattle, WA",
+                    evaluatedRole = selectedRole,
+                    evaluatedExperience = "Senior (6-8 yrs)",
+                    evaluatedLocation = "Seattle, WA",
+                    resumeJobTitles = listOf("Lead Android Developer"),
+                    recommendedRoles = listOf("Senior Android Engineer", "Staff Mobile Architect"),
+                    skills = listOf("Kotlin", "Jetpack Compose", "Coroutines"),
+                    onRunGroundedAnalysis = { nextRole ->
+                        selectedRole = nextRole
+                        clickedAnalyzeCount++
+                    },
+                    onBack = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("salary_dashboard_screen").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_dashboard_role_chip_1").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Staff Mobile Architect", selectedRole)
+        assertEquals(1, clickedAnalyzeCount)
+
+        composeTestRule.onNodeWithTag("salary_result_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_resume_fit_badge").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("salary_role_comparison_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_role_comparison_chart").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_role_comparison_item_0").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("salary_trend_chart_card").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("salary_grounding_sources_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_grounding_query_chip_0").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("salary_grounding_source_chip_0").performScrollTo().assertIsDisplayed()
+    }
 }
+
+
+
 

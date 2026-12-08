@@ -38,11 +38,15 @@ import com.example.ui.screens.MockInterviewScreen
 import com.example.ui.screens.RecommendedSkillsScreen
 import com.example.ui.screens.ResumeCameraPreviewScreen
 import com.example.ui.screens.ResumeHistoryScreen
+import com.example.ui.screens.SalaryDashboardScreen
+import com.example.ui.screens.ScoreDashboardScreen
 import com.example.ui.screens.SkillBenchmarkScreen
+import com.example.ui.screens.SkillGapVisualizationScreen
 import com.example.ui.screens.SkillMatchedJobsScreen
 import com.example.ui.theme.ResumeAiTheme
 import com.example.util.configureAppCheck
 import kotlinx.coroutines.launch
+import java.io.File
 
 sealed interface AppScreen {
     data object Home : AppScreen
@@ -52,9 +56,12 @@ sealed interface AppScreen {
     data object History : AppScreen
     data object LinkedInSyncSummary : AppScreen
     data object SkillBenchmark : AppScreen
+    data object SkillGapVisualization : AppScreen
     data object CameraScanner : AppScreen
     data object SkillMatchedJobs : AppScreen
     data object RecommendedSkills : AppScreen
+    data object ScoreDashboard : AppScreen
+    data object SalaryDashboard : AppScreen
 }
 
 class MainActivity : ComponentActivity() {
@@ -148,6 +155,8 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
     val linkedInSelection by viewModel.linkedInImportSelection.collectAsState()
     val isLinkedInSyncing by viewModel.isLinkedInSyncing.collectAsState()
     val shouldOpenLinkedInSync by viewModel.shouldOpenLinkedInSyncSummary.collectAsState()
+    val videoEvaluationState by viewModel.videoEvaluationState.collectAsState()
+    val videoEvaluationHistory by viewModel.videoEvaluationHistory.collectAsState()
     var currentScreen by remember { mutableStateOf<AppScreen>(AppScreen.Home) }
 
     // Runtime Permission Handler State before initiating MockInterviewScreen
@@ -243,6 +252,15 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
                 },
                 onNavigateToRecommendedSkills = {
                     currentScreen = AppScreen.RecommendedSkills
+                },
+                onNavigateToSkillVisualization = {
+                    currentScreen = AppScreen.SkillGapVisualization
+                },
+                onNavigateToScoreDashboard = {
+                    currentScreen = AppScreen.ScoreDashboard
+                },
+                onNavigateToSalaryDashboard = {
+                    currentScreen = AppScreen.SalaryDashboard
                 }
             )
         }
@@ -278,6 +296,18 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
                 },
                 onOpenRecommendedSkills = {
                     currentScreen = AppScreen.RecommendedSkills
+                },
+                onOpenSkillVisualization = {
+                    currentScreen = AppScreen.SkillGapVisualization
+                },
+                onOpenMatchedJobs = {
+                    currentScreen = AppScreen.SkillMatchedJobs
+                },
+                onOpenScoreDashboard = {
+                    currentScreen = AppScreen.ScoreDashboard
+                },
+                onOpenSalaryDashboard = {
+                    currentScreen = AppScreen.SalaryDashboard
                 }
             )
         }
@@ -324,7 +354,22 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
                 onToggleChecklistItem = { id ->
                     viewModel.toggleChecklistItem(id)
                 },
+                videoEvaluationState = videoEvaluationState,
+                videoEvaluationHistory = videoEvaluationHistory,
+                onEvaluateVideo = { videoFile: File, question: String, role: String, durationSeconds: Int ->
+                    viewModel.evaluateRecordedInterviewVideo(
+                        videoFile = videoFile,
+                        question = question,
+                        targetRole = role,
+                        resumeContext = screen.resumeText,
+                        durationSeconds = durationSeconds
+                    )
+                },
+                onResetVideoEvaluation = {
+                    viewModel.resetVideoEvaluationState()
+                },
                 onBack = {
+                    viewModel.resetVideoEvaluationState()
                     val state = uiState
                     if (state is ResumeUiState.Success) {
                         currentScreen = AppScreen.AnalysisResult(state.result)
@@ -417,6 +462,29 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
                     } else {
                         currentScreen = AppScreen.Home
                     }
+                },
+                onOpenVisualizationScreen = {
+                    currentScreen = AppScreen.SkillGapVisualization
+                }
+            )
+        }
+
+        is AppScreen.SkillGapVisualization -> {
+            SkillGapVisualizationScreen(
+                viewModel = viewModel,
+                onBack = {
+                    val state = uiState
+                    if (state is ResumeUiState.Success) {
+                        currentScreen = AppScreen.AnalysisResult(state.result)
+                    } else {
+                        currentScreen = AppScreen.Home
+                    }
+                },
+                onOpenRecommendedSkills = {
+                    currentScreen = AppScreen.RecommendedSkills
+                },
+                onOpenBenchmarkScreen = {
+                    currentScreen = AppScreen.SkillBenchmark
                 }
             )
         }
@@ -425,6 +493,11 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
             ResumeCameraPreviewScreen(
                 onTextExtractedConfirmed = { extractedText ->
                     viewModel.ingestOcrResumeText(extractedText)
+                    viewModel.resetToInput()
+                    currentScreen = AppScreen.Home
+                },
+                onStructuredResumeConfirmed = { structuredParsed ->
+                    viewModel.saveStructuredScanResult(structuredParsed)
                     viewModel.resetToInput()
                     currentScreen = AppScreen.Home
                 },
@@ -453,6 +526,47 @@ fun ResumeAppNavigation(viewModel: ResumeViewModel) {
 
         is AppScreen.RecommendedSkills -> {
             RecommendedSkillsScreen(
+                viewModel = viewModel,
+                onBack = {
+                    val state = uiState
+                    if (state is ResumeUiState.Success) {
+                        currentScreen = AppScreen.AnalysisResult(state.result)
+                    } else {
+                        currentScreen = AppScreen.Home
+                    }
+                }
+            )
+        }
+
+        is AppScreen.ScoreDashboard -> {
+            ScoreDashboardScreen(
+                viewModel = viewModel,
+                onBack = {
+                    val state = uiState
+                    if (state is ResumeUiState.Success) {
+                        currentScreen = AppScreen.AnalysisResult(state.result)
+                    } else {
+                        currentScreen = AppScreen.Home
+                    }
+                },
+                onOpenImprovements = { result ->
+                    viewModel.selectSavedAnalysis(result)
+                    viewModel.setDetailTab(2)
+                    currentScreen = AppScreen.AnalysisResult(result)
+                },
+                onOpenSkillGaps = {
+                    currentScreen = AppScreen.SkillGapVisualization
+                },
+                onOpenFullAnalysis = { result ->
+                    viewModel.selectSavedAnalysis(result)
+                    viewModel.setDetailTab(0)
+                    currentScreen = AppScreen.AnalysisResult(result)
+                }
+            )
+        }
+
+        is AppScreen.SalaryDashboard -> {
+            SalaryDashboardScreen(
                 viewModel = viewModel,
                 onBack = {
                     val state = uiState

@@ -19,16 +19,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.WarningAmber
 import com.example.data.model.ApplicationStatus
+import com.example.data.repository.JobFilterMatcher
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -42,11 +43,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,23 +71,48 @@ fun JobSearch(
     viewModel: ResumeViewModel,
     modifier: Modifier = Modifier,
     onCompareSkillGap: ((ExternalJobPosting) -> Unit)? = null,
-    onOpenLazyJobsScreen: (() -> Unit)? = null
+    onOpenLazyJobsScreen: (() -> Unit)? = null,
+    showFilterBar: Boolean = true
 ) {
     val context = LocalContext.current
-    val externalJobs by viewModel.externalJobs.collectAsState()
-    val isLoading by viewModel.isExternalJobsLoading.collectAsState()
-    val errorMsg by viewModel.externalJobsError.collectAsState()
-    val queryState by viewModel.jobSearchQuery.collectAsState()
-    val candidateSkills by viewModel.userSkillSetForGap.collectAsState()
-    val targetRole by viewModel.targetRoleInput.collectAsState()
+    val externalJobs by viewModel.externalJobs.collectAsStateWithLifecycle()
+    val filterState by viewModel.jobDiscoveryFilterState.collectAsStateWithLifecycle()
+    val filteredJobs = remember(externalJobs, filterState) {
+        JobFilterMatcher.filterExternalJobs(externalJobs, filterState)
+    }
+    val isLoading by viewModel.isExternalJobsLoading.collectAsStateWithLifecycle()
+    val errorMsg by viewModel.externalJobsError.collectAsStateWithLifecycle()
+    val queryState by viewModel.jobSearchQuery.collectAsStateWithLifecycle()
+    val candidateSkills by viewModel.userSkillSetForGap.collectAsStateWithLifecycle()
+    val targetRole by viewModel.targetRoleInput.collectAsStateWithLifecycle()
 
-    var localQuery by remember(queryState) {
-        mutableStateOf(queryState.ifBlank { targetRole.ifBlank { candidateSkills.firstOrNull() ?: "Software Engineer" } })
+    val preferredRoleQuery = remember(queryState, targetRole, candidateSkills) {
+        queryState.ifBlank { targetRole.ifBlank { candidateSkills.firstOrNull() ?: "Software Engineer" } }
+    }
+    var localQuery by remember(preferredRoleQuery) {
+        mutableStateOf(preferredRoleQuery)
     }
 
-    LaunchedEffect(Unit) {
-        if (externalJobs.isEmpty() && !isLoading) {
-            viewModel.searchExternalJobs(localQuery, candidateSkills)
+    val roleOptions = remember(targetRole) {
+        buildList {
+            if (targetRole.isNotBlank()) add(targetRole.trim())
+            addAll(
+                listOf(
+                    "Android Engineer",
+                    "Full Stack Engineer",
+                    "AI / ML Engineer",
+                    "Product Manager",
+                    "Growth Marketing",
+                    "Data Analyst",
+                    "DevOps / SRE"
+                )
+            )
+        }.distinctBy { it.lowercase() }.take(7)
+    }
+
+    LaunchedEffect(preferredRoleQuery) {
+        if (externalJobs.isEmpty() && !isLoading && errorMsg == null) {
+            viewModel.searchExternalJobs(preferredRoleQuery, candidateSkills)
         }
     }
 
@@ -180,6 +206,33 @@ fun JobSearch(
                     }
                 }
 
+                // Quick target job role selector chips
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Target Job Role:",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    roleOptions.forEachIndexed { idx, role ->
+                        FilterChip(
+                            selected = localQuery.equals(role, ignoreCase = true),
+                            onClick = {
+                                localQuery = role
+                                viewModel.updateTargetRole(role)
+                                viewModel.searchExternalJobs(role, candidateSkills)
+                            },
+                            label = { Text(role, fontSize = 11.sp) },
+                            modifier = Modifier.testTag("job_search_role_chip_$idx")
+                        )
+                    }
+                }
+
                 // Quick skill filter pills from parsed resume
                 if (candidateSkills.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -230,6 +283,22 @@ fun JobSearch(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+
+        if (showFilterBar) {
+            JobDiscoveryFilterBar(
+                filterState = filterState,
+                totalCount = externalJobs.size,
+                filteredCount = filteredJobs.size,
+                onFilterChange = { viewModel.updateJobDiscoveryFilter(it) },
+                onResetFilters = { viewModel.resetJobDiscoveryFilters() },
+                onApplyWithAi = {
+                    viewModel.loadJobOpportunities(
+                        targetRole = localQuery.ifBlank { targetRole }
+                    )
+                }
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+        }
 
         if (!errorMsg.isNullOrBlank()) {
             Surface(
@@ -296,16 +365,55 @@ fun JobSearch(
                     )
                 }
             }
+        } else if (filteredJobs.isEmpty() && externalJobs.isNotEmpty()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("job_search_filtered_empty"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "No live jobs match your active filters",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Try relaxing Remote/On-site, salary range, or job type filters (${externalJobs.size} total available).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.resetJobDiscoveryFilters() },
+                        modifier = Modifier.testTag("job_search_reset_filters_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Reset Filters", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         } else {
             Text(
-                text = "Found ${externalJobs.size} live openings ranked by skill overlap:",
+                text = if (filterState.hasActiveFilters) {
+                    "Showing ${filteredJobs.size} of ${externalJobs.size} filtered live openings:"
+                } else {
+                    "Found ${filteredJobs.size} live openings ranked by skill overlap:"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 8.dp)
             )
 
-            externalJobs.forEachIndexed { idx, job ->
+            filteredJobs.forEachIndexed { idx, job ->
                 ExternalJobPostingCard(
                     index = idx + 1,
                     job = job,
@@ -497,7 +605,7 @@ fun ExternalJobPostingCard(
                         .testTag("compare_skill_gap_btn_$index"),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Icon(imageVector = Icons.Default.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(imageVector = Icons.AutoMirrored.Filled.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Gaps", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
@@ -523,7 +631,7 @@ fun ExternalJobPostingCard(
                         .testTag("external_apply_btn_$index"),
                     shape = RoundedCornerShape(10.dp)
                 ) {
-                    Icon(imageVector = Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(imageVector = Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Apply", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }

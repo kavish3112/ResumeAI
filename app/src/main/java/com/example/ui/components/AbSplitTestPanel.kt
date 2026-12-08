@@ -25,11 +25,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,11 +48,11 @@ fun AbSplitTestPanel(
     viewModel: ResumeViewModel,
     modifier: Modifier = Modifier
 ) {
-    val currentDraft by viewModel.resumeInputText.collectAsState()
-    val results by viewModel.abTestResults.collectAsState()
-    val isTesting by viewModel.isAbTesting.collectAsState()
+    val currentDraft by viewModel.resumeInputText.collectAsStateWithLifecycle()
+    val results by viewModel.abTestResults.collectAsStateWithLifecycle()
+    val isTesting by viewModel.isAbTesting.collectAsStateWithLifecycle()
 
-    var variationA by remember { mutableStateOf(currentDraft) }
+    var variationA by remember(currentDraft) { mutableStateOf(currentDraft) }
     var variationB by remember { mutableStateOf("") }
     var targetJd by remember { mutableStateOf("") }
 

@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,18 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -31,12 +44,17 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -46,9 +64,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
@@ -58,9 +79,9 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -104,10 +125,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.EvaluatedAnswer
@@ -116,7 +133,10 @@ import com.example.data.model.InterviewEvaluationReport
 import com.example.data.model.InterviewFlashcard
 import com.example.data.model.InterviewQuestion
 import com.example.data.model.InterviewSessionRecord
+import com.example.data.model.RecordedVideoClip
 import com.example.data.model.ScheduledInterview
+import com.example.data.model.VideoEvaluationUiState
+import com.example.data.model.VideoInterviewFeedback
 import com.example.data.model.VoiceNote
 import com.example.data.repository.ResumeRepository
 import com.example.ui.components.InterviewAnalytics
@@ -126,6 +146,8 @@ import com.example.ui.components.InterviewHistoryProgressChart
 import com.example.ui.components.InterviewPrepChecklistCard
 import com.example.ui.components.QuickInterviewTips
 import com.example.ui.components.ThemeToggleButton
+import com.example.ui.components.VideoInterviewFeedbackSection
+import com.example.ui.components.VideoStyleAndClarityResultCard
 import com.example.ui.components.VoiceToTextNotes
 import com.example.ui.theme.SalaryPurple
 import com.example.ui.theme.SalaryPurpleContainer
@@ -134,7 +156,9 @@ import com.example.ui.theme.ScoreAmberContainer
 import com.example.ui.theme.ScoreGreen
 import com.example.ui.theme.ScoreGreenContainer
 import com.example.ui.theme.ScoreRose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 
 enum class InterviewStep {
@@ -167,23 +191,58 @@ fun MockInterviewScreen(
     isChecklistLoading: Boolean = false,
     onGenerateChecklist: (company: String, role: String) -> Unit = { _, _ -> },
     onToggleChecklistItem: (String) -> Unit = {},
+    videoEvaluationState: VideoEvaluationUiState = VideoEvaluationUiState.Idle,
+    videoEvaluationHistory: List<VideoInterviewFeedback> = emptyList(),
+    onEvaluateVideo: (videoFile: File, question: String, targetRole: String, durationSeconds: Int) -> Unit = { _, _, _, _ -> },
+    onResetVideoEvaluation: () -> Unit = {},
+    initialStepForTest: InterviewStep = InterviewStep.PREPARATION,
+    initialQuestionsForTest: List<InterviewQuestion> = emptyList(),
+    initialVideoClipForTest: RecordedVideoClip? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    var interviewStep by remember { mutableStateOf(InterviewStep.PREPARATION) }
+    var interviewStep by remember { mutableStateOf(initialStepForTest) }
     var targetRole by remember { mutableStateOf(initialTargetRole.ifBlank { "Senior Software Engineer" }) }
 
     // Interview Questions & State
-    val questions = remember { mutableStateListOf<InterviewQuestion>() }
+    val questions = remember {
+        mutableStateListOf<InterviewQuestion>().apply {
+            if (initialQuestionsForTest.isNotEmpty()) addAll(initialQuestionsForTest)
+        }
+    }
     var currentQuestionIndex by remember { mutableIntStateOf(0) }
     var isPaused by remember { mutableStateOf(false) }
     var isCameraEnabled by remember { mutableStateOf(true) }
+    var useFrontCamera by remember { mutableStateOf(true) }
     var isMicMuted by remember { mutableStateOf(false) }
+    var permissionRefreshTick by remember { mutableIntStateOf(0) }
     var candidateAnswerText by remember { mutableStateOf("") }
     var evaluationReport by remember { mutableStateOf<InterviewEvaluationReport?>(null) }
     var isTtsSpeaking by remember { mutableStateOf(false) }
+    var recordedVideoClip by remember { mutableStateOf<RecordedVideoClip?>(initialVideoClipForTest) }
+    var isRecordingVideo by remember { mutableStateOf(false) }
+    val sessionVideoFeedbacks = remember { mutableStateListOf<VideoInterviewFeedback>() }
+
+    // Auto-populate answer transcript & capture session video feedback when Gemini succeeds
+    LaunchedEffect(videoEvaluationState) {
+        if (videoEvaluationState is VideoEvaluationUiState.Success) {
+            val feedback = videoEvaluationState.feedback
+            val transcript = feedback.transcriptSummary.trim()
+            if (transcript.isNotBlank() && candidateAnswerText.isBlank()) {
+                candidateAnswerText = transcript
+            }
+            val existingIdx = sessionVideoFeedbacks.indexOfFirst {
+                it.evaluatedQuestion == feedback.evaluatedQuestion
+            }
+            if (existingIdx >= 0) {
+                sessionVideoFeedbacks[existingIdx] = feedback
+            } else {
+                sessionVideoFeedbacks.add(feedback)
+            }
+        }
+    }
 
     // Text To Speech
     var tts by remember { mutableStateOf<TextToSpeech?>(null) }
@@ -224,6 +283,7 @@ fun MockInterviewScreen(
     ) { permissions ->
         isCameraEnabled = permissions[Manifest.permission.CAMERA] == true
         isMicMuted = permissions[Manifest.permission.RECORD_AUDIO] != true
+        permissionRefreshTick++
     }
 
     fun speakCurrentQuestion(text: String) {
@@ -239,6 +299,10 @@ fun MockInterviewScreen(
             interviewStep = InterviewStep.IN_PROGRESS
             currentQuestionIndex = 0
             candidateAnswerText = ""
+            recordedVideoClip = null
+            isRecordingVideo = false
+            sessionVideoFeedbacks.clear()
+            onResetVideoEvaluation()
 
             // Request Camera and Audio permissions
             permissionLauncher.launch(
@@ -258,6 +322,7 @@ fun MockInterviewScreen(
 
     fun finishInterview() {
         tts?.stop()
+        isRecordingVideo = false
         interviewStep = InterviewStep.EVALUATING
         coroutineScope.launch {
             // Save current answer
@@ -276,6 +341,9 @@ fun MockInterviewScreen(
         if (currentQuestionIndex in questions.indices) {
             questions[currentQuestionIndex] = questions[currentQuestionIndex].copy(candidateAnswer = candidateAnswerText)
         }
+        recordedVideoClip = null
+        isRecordingVideo = false
+        onResetVideoEvaluation()
         if (currentQuestionIndex < questions.size - 1) {
             currentQuestionIndex++
             candidateAnswerText = ""
@@ -288,6 +356,7 @@ fun MockInterviewScreen(
     BackHandler {
         if (interviewStep == InterviewStep.IN_PROGRESS) {
             tts?.stop()
+            isRecordingVideo = false
             interviewStep = InterviewStep.PREPARATION
         } else {
             tts?.stop()
@@ -296,6 +365,7 @@ fun MockInterviewScreen(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
                 title = {
@@ -353,90 +423,124 @@ fun MockInterviewScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background)
+                .background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.TopCenter
         ) {
-            when (interviewStep) {
-                InterviewStep.PREPARATION -> {
-                    InterviewPreparationView(
-                        repository = repository,
-                        resumeText = resumeText,
-                        targetRole = targetRole,
-                        scheduledInterviews = scheduledInterviews,
-                        onScheduleInterview = onScheduleInterview,
-                        onMarkAddedToCalendar = onMarkAddedToCalendar,
-                        onDeleteScheduledInterview = onDeleteScheduledInterview,
-                        voiceNotes = voiceNotes,
-                        onSaveVoiceNote = onSaveVoiceNote,
-                        onDeleteVoiceNote = onDeleteVoiceNote,
-                        interviewHistory = interviewHistory,
-                        flashcards = flashcards,
-                        isFlashcardsLoading = isFlashcardsLoading,
-                        onGenerateFlashcards = onGenerateFlashcards,
-                        onToggleFlashcardMastered = onToggleFlashcardMastered,
-                        prepChecklist = prepChecklist,
-                        isChecklistLoading = isChecklistLoading,
-                        onGenerateChecklist = onGenerateChecklist,
-                        onToggleChecklistItem = onToggleChecklistItem,
-                        onRoleChange = { targetRole = it },
-                        onStart = { startInterview() }
-                    )
-                }
-
-                InterviewStep.IN_PROGRESS -> {
-                    if (questions.isNotEmpty() && currentQuestionIndex in questions.indices) {
-                        val currentQ = questions[currentQuestionIndex]
-                        InterviewLiveSessionView(
-                            currentQuestion = currentQ,
-                            questionNumber = currentQuestionIndex + 1,
-                            totalQuestions = questions.size,
-                            isPaused = isPaused,
-                            isCameraEnabled = isCameraEnabled,
-                            isMicMuted = isMicMuted,
-                            candidateAnswerText = candidateAnswerText,
-                            onAnswerTextChange = { candidateAnswerText = it },
-                            onToggleCamera = { isCameraEnabled = !isCameraEnabled },
-                            onToggleMic = { isMicMuted = !isMicMuted },
-                            onTogglePause = {
-                                isPaused = !isPaused
-                                if (isPaused) tts?.stop() else speakCurrentQuestion(currentQ.questionText)
-                            },
-                            onReplayQuestion = { speakCurrentQuestion(currentQ.questionText) },
-                            onStartVoiceInput = {
-                                try {
-                                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your answer clearly...")
-                                    }
-                                    speechLauncher.launch(intent)
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Voice input unavailable on this device. Please use text box.", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            onNext = { nextQuestion() },
-                            onEndInterview = { finishInterview() }
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 860.dp)
+                    .fillMaxSize()
+            ) {
+                when (interviewStep) {
+                    InterviewStep.PREPARATION -> {
+                        InterviewPreparationView(
+                            repository = repository,
+                            resumeText = resumeText,
+                            targetRole = targetRole,
+                            scheduledInterviews = scheduledInterviews,
+                            onScheduleInterview = onScheduleInterview,
+                            onMarkAddedToCalendar = onMarkAddedToCalendar,
+                            onDeleteScheduledInterview = onDeleteScheduledInterview,
+                            voiceNotes = voiceNotes,
+                            onSaveVoiceNote = onSaveVoiceNote,
+                            onDeleteVoiceNote = onDeleteVoiceNote,
+                            interviewHistory = interviewHistory,
+                            videoEvaluationHistory = videoEvaluationHistory,
+                            flashcards = flashcards,
+                            isFlashcardsLoading = isFlashcardsLoading,
+                            onGenerateFlashcards = onGenerateFlashcards,
+                            onToggleFlashcardMastered = onToggleFlashcardMastered,
+                            prepChecklist = prepChecklist,
+                            isChecklistLoading = isChecklistLoading,
+                            onGenerateChecklist = onGenerateChecklist,
+                            onToggleChecklistItem = onToggleChecklistItem,
+                            onRoleChange = { targetRole = it },
+                            onStart = { startInterview() }
                         )
-                    } else {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
+                    }
+
+                    InterviewStep.IN_PROGRESS -> {
+                        if (questions.isNotEmpty() && currentQuestionIndex in questions.indices) {
+                            val currentQ = questions[currentQuestionIndex]
+                            InterviewLiveSessionView(
+                                currentQuestion = currentQ,
+                                questionNumber = currentQuestionIndex + 1,
+                                totalQuestions = questions.size,
+                                isPaused = isPaused,
+                                isCameraEnabled = isCameraEnabled,
+                                useFrontCamera = useFrontCamera,
+                                isMicMuted = isMicMuted,
+                                permissionRefreshTick = permissionRefreshTick,
+                                candidateAnswerText = candidateAnswerText,
+                                recordedVideoClip = recordedVideoClip,
+                                isRecordingVideo = isRecordingVideo,
+                                videoEvaluationState = videoEvaluationState,
+                                onRecordingStateChange = { recording -> isRecordingVideo = recording },
+                                onVideoClipCaptured = { clip -> recordedVideoClip = clip },
+                                onAnalyzeRecordedVideo = { clip ->
+                                    onEvaluateVideo(
+                                        File(clip.filePath),
+                                        currentQ.questionText,
+                                        targetRole,
+                                        clip.durationSeconds
+                                    )
+                                },
+                                onDiscardVideoClip = {
+                                    recordedVideoClip = null
+                                    onResetVideoEvaluation()
+                                },
+                                onRequestCameraAndMicPermissions = {
+                                    permissionLauncher.launch(
+                                        arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+                                    )
+                                },
+                                onAnswerTextChange = { candidateAnswerText = it },
+                                onToggleCamera = { isCameraEnabled = !isCameraEnabled },
+                                onSwitchCameraLens = { useFrontCamera = !useFrontCamera },
+                                onToggleMic = { isMicMuted = !isMicMuted },
+                                onTogglePause = {
+                                    isPaused = !isPaused
+                                    if (isPaused) tts?.stop() else speakCurrentQuestion(currentQ.questionText)
+                                },
+                                onReplayQuestion = { speakCurrentQuestion(currentQ.questionText) },
+                                onStartVoiceInput = {
+                                    try {
+                                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+                                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak your answer clearly...")
+                                        }
+                                        speechLauncher.launch(intent)
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "Voice input unavailable on this device. Please use text box.", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onNext = { nextQuestion() },
+                                onEndInterview = { finishInterview() }
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
                         }
                     }
-                }
 
-                InterviewStep.EVALUATING -> {
-                    InterviewEvaluatingView()
-                }
+                    InterviewStep.EVALUATING -> {
+                        InterviewEvaluatingView()
+                    }
 
-                InterviewStep.REPORT -> {
-                    evaluationReport?.let { report ->
-                        InterviewReportView(
-                            report = report,
-                            questions = questions,
-                            interviewHistory = interviewHistory,
-                            targetRole = targetRole,
-                            onRestart = { startInterview() },
-                            onFinish = onBack
-                        )
+                    InterviewStep.REPORT -> {
+                        evaluationReport?.let { report ->
+                            InterviewReportView(
+                                report = report,
+                                questions = questions,
+                                interviewHistory = interviewHistory,
+                                sessionVideoFeedbacks = sessionVideoFeedbacks,
+                                targetRole = targetRole,
+                                onRestart = { startInterview() },
+                                onFinish = onBack
+                            )
+                        }
                     }
                 }
             }
@@ -457,6 +561,7 @@ private fun InterviewPreparationView(
     onSaveVoiceNote: (title: String, content: String, category: String, durationSeconds: Int) -> Unit,
     onDeleteVoiceNote: (String) -> Unit,
     interviewHistory: List<InterviewSessionRecord>,
+    videoEvaluationHistory: List<VideoInterviewFeedback> = emptyList(),
     flashcards: List<InterviewFlashcard>,
     isFlashcardsLoading: Boolean,
     onGenerateFlashcards: (String) -> Unit,
@@ -606,6 +711,14 @@ private fun InterviewPreparationView(
             InterviewHistoryProgressChart(sessions = interviewHistory)
         }
 
+        if (videoEvaluationHistory.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(16.dp))
+            RecentVideoCoachingCard(
+                feedback = videoEvaluationHistory.first(),
+                totalClipsEvaluated = videoEvaluationHistory.size
+            )
+        }
+
         Spacer(modifier = Modifier.height(22.dp))
 
         Button(
@@ -643,6 +756,7 @@ private fun InterviewPhaseItem(title: String, desc: String) {
     }
 }
 
+@SuppressLint("MissingPermission")
 @Composable
 private fun InterviewLiveSessionView(
     currentQuestion: InterviewQuestion,
@@ -650,10 +764,21 @@ private fun InterviewLiveSessionView(
     totalQuestions: Int,
     isPaused: Boolean,
     isCameraEnabled: Boolean,
+    useFrontCamera: Boolean,
     isMicMuted: Boolean,
+    permissionRefreshTick: Int,
     candidateAnswerText: String,
+    recordedVideoClip: RecordedVideoClip?,
+    isRecordingVideo: Boolean,
+    videoEvaluationState: VideoEvaluationUiState,
+    onRecordingStateChange: (Boolean) -> Unit,
+    onVideoClipCaptured: (RecordedVideoClip) -> Unit,
+    onAnalyzeRecordedVideo: (RecordedVideoClip) -> Unit,
+    onDiscardVideoClip: () -> Unit,
+    onRequestCameraAndMicPermissions: () -> Unit,
     onAnswerTextChange: (String) -> Unit,
     onToggleCamera: () -> Unit,
+    onSwitchCameraLens: () -> Unit,
     onToggleMic: () -> Unit,
     onTogglePause: () -> Unit,
     onReplayQuestion: () -> Unit,
@@ -661,6 +786,7 @@ private fun InterviewLiveSessionView(
     onNext: () -> Unit,
     onEndInterview: () -> Unit
 ) {
+    val context = LocalContext.current
     val infiniteTransition = rememberInfiniteTransition(label = "avatar_anim")
     val avatarPulse by infiniteTransition.animateFloat(
         initialValue = 0.95f,
@@ -672,9 +798,114 @@ private fun InterviewLiveSessionView(
         label = "pulse_anim"
     )
 
+    var videoCaptureUseCase by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var activeRecording by remember { mutableStateOf<Recording?>(null) }
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    var boundCameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+
+    val hasCamPermission = remember(context, isCameraEnabled, permissionRefreshTick) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    LaunchedEffect(isRecordingVideo) {
+        if (isRecordingVideo) {
+            elapsedSec = 0
+            while (true) {
+                delay(1000L)
+                elapsedSec++
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                activeRecording?.stop()
+                activeRecording = null
+                boundCameraProvider?.unbindAll()
+            } catch (_: Throwable) {
+                // Ignore stop errors on dispose
+            }
+        }
+    }
+
+    fun toggleVideoRecording() {
+        val currentActive = activeRecording
+        if (currentActive != null) {
+            currentActive.stop()
+            activeRecording = null
+            onRecordingStateChange(false)
+            return
+        }
+
+        if (!hasCamPermission) {
+            onRequestCameraAndMicPermissions()
+            return
+        }
+
+        val videoCapture = videoCaptureUseCase
+        if (!isCameraEnabled || videoCapture == null) {
+            Toast.makeText(
+                context,
+                "Enable your camera to record a video answer.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val dir = File(context.cacheDir, "interview_videos").apply { mkdirs() }
+        val outputFile = File(dir, "interview_q${questionNumber}_${System.currentTimeMillis()}.mp4")
+        val outputOptions = FileOutputOptions.Builder(outputFile).build()
+        val hasAudioPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        var pendingRecording = videoCapture.output.prepareRecording(context, outputOptions)
+        if (hasAudioPerm && !isMicMuted) {
+            pendingRecording = pendingRecording.withAudioEnabled()
+        }
+
+        activeRecording = pendingRecording.start(ContextCompat.getMainExecutor(context)) { event ->
+            when (event) {
+                is VideoRecordEvent.Start -> {
+                    onRecordingStateChange(true)
+                }
+
+                is VideoRecordEvent.Finalize -> {
+                    onRecordingStateChange(false)
+                    activeRecording = null
+                    if (event.hasError()) {
+                        Toast.makeText(
+                            context,
+                            "Video recording failed (code ${event.error}).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else if (outputFile.exists() && outputFile.length() > 0L) {
+                        val recordedSeconds = (event.recordingStats.recordedDurationNanos / 1_000_000_000L)
+                            .toInt()
+                            .coerceAtLeast(elapsedSec.coerceAtLeast(1))
+                        onVideoClipCaptured(
+                            RecordedVideoClip(
+                                filePath = outputFile.absolutePath,
+                                fileSizeBytes = outputFile.length(),
+                                mimeType = "video/mp4",
+                                durationSeconds = recordedSeconds
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(14.dp)
     ) {
         // Top status & progress
@@ -696,19 +927,19 @@ private fun InterviewLiveSessionView(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                IconButton(onClick = onReplayQuestion, modifier = Modifier.size(34.dp)) {
-                    Icon(imageVector = Icons.Default.VolumeUp, contentDescription = "Replay question", tint = MaterialTheme.colorScheme.primary)
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(onClick = onReplayQuestion, modifier = Modifier.size(48.dp)) {
+                    Icon(imageVector = Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Replay question", tint = MaterialTheme.colorScheme.primary)
                 }
-                IconButton(onClick = onTogglePause, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onTogglePause, modifier = Modifier.size(48.dp)) {
                     Icon(
                         imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = "Pause",
+                        contentDescription = if (isPaused) "Resume interview" else "Pause interview",
                         tint = if (isPaused) ScoreGreen else ScoreAmber
                     )
                 }
-                IconButton(onClick = onEndInterview, modifier = Modifier.size(34.dp)) {
-                    Icon(imageVector = Icons.Default.CallEnd, contentDescription = "End", tint = ScoreRose)
+                IconButton(onClick = onEndInterview, modifier = Modifier.size(48.dp)) {
+                    Icon(imageVector = Icons.Default.CallEnd, contentDescription = "End interview", tint = ScoreRose)
                 }
             }
         }
@@ -798,63 +1029,118 @@ private fun InterviewLiveSessionView(
                     contentAlignment = Alignment.Center
                 ) {
                     if (isCameraEnabled) {
-                        val cameraContext = LocalContext.current
                         val lifecycleOwner = LocalLifecycleOwner.current
-                        val hasCamPermission = remember(cameraContext, isCameraEnabled) {
-                            ContextCompat.checkSelfPermission(
-                                cameraContext,
-                                Manifest.permission.CAMERA
-                            ) == PackageManager.PERMISSION_GRANTED
-                        }
-                        var cameraHardwareReady by remember { mutableStateOf(true) }
+                        var cameraHardwareReady by remember(useFrontCamera, permissionRefreshTick) { mutableStateOf(true) }
 
                         if (hasCamPermission && cameraHardwareReady) {
                             Box(modifier = Modifier.fillMaxSize()) {
-                                AndroidView(
-                                    factory = { ctx ->
-                                        val previewView = PreviewView(ctx)
-                                        try {
-                                            val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                                            cameraProviderFuture.addListener({
-                                                try {
-                                                    val cameraProvider = cameraProviderFuture.get()
-                                                    val preview = Preview.Builder().build().also {
-                                                        it.surfaceProvider = previewView.surfaceProvider
+                                androidx.compose.runtime.key(useFrontCamera) {
+                                    AndroidView(
+                                        factory = { ctx ->
+                                            val previewView = PreviewView(ctx)
+                                            try {
+                                                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                                                cameraProviderFuture.addListener({
+                                                    try {
+                                                        val cameraProvider = cameraProviderFuture.get()
+                                                        boundCameraProvider = cameraProvider
+                                                        val preview = Preview.Builder().build().also {
+                                                            it.surfaceProvider = previewView.surfaceProvider
+                                                        }
+                                                        val qualitySelector = QualitySelector.from(
+                                                            Quality.SD,
+                                                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                                                        )
+                                                        val recorder = Recorder.Builder()
+                                                            .setQualitySelector(qualitySelector)
+                                                            .build()
+                                                        val videoCapture = VideoCapture.withOutput(recorder)
+                                                        videoCaptureUseCase = videoCapture
+
+                                                        val preferred = if (useFrontCamera) {
+                                                            CameraSelector.DEFAULT_FRONT_CAMERA
+                                                        } else {
+                                                            CameraSelector.DEFAULT_BACK_CAMERA
+                                                        }
+                                                        val selector = if (cameraProvider.hasCamera(preferred)) {
+                                                            preferred
+                                                        } else if (cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
+                                                            CameraSelector.DEFAULT_FRONT_CAMERA
+                                                        } else {
+                                                            CameraSelector.DEFAULT_BACK_CAMERA
+                                                        }
+                                                        cameraProvider.unbindAll()
+                                                        cameraProvider.bindToLifecycle(
+                                                            lifecycleOwner,
+                                                            selector,
+                                                            preview,
+                                                            videoCapture
+                                                        )
+                                                    } catch (_: Throwable) {
+                                                        cameraHardwareReady = false
                                                     }
-                                                    val selector = if (cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
-                                                        CameraSelector.DEFAULT_FRONT_CAMERA
-                                                    } else {
-                                                        CameraSelector.DEFAULT_BACK_CAMERA
-                                                    }
-                                                    cameraProvider.unbindAll()
-                                                    cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
-                                                } catch (_: Throwable) {
-                                                    cameraHardwareReady = false
-                                                }
-                                            }, ContextCompat.getMainExecutor(ctx))
-                                        } catch (_: Throwable) {
-                                            cameraHardwareReady = false
-                                        }
-                                        previewView
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("candidate_camerax_preview")
-                                )
+                                                }, ContextCompat.getMainExecutor(ctx))
+                                            } catch (_: Throwable) {
+                                                cameraHardwareReady = false
+                                            }
+                                            previewView
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("candidate_camerax_preview")
+                                    )
+                                }
                                 Surface(
-                                    color = Color.Black.copy(alpha = 0.45f),
+                                    color = Color.Black.copy(alpha = 0.55f),
                                     shape = RoundedCornerShape(8.dp),
                                     modifier = Modifier
                                         .align(Alignment.TopStart)
                                         .padding(8.dp)
+                                        .testTag("video_recording_timer_badge")
                                 ) {
+                                    val mins = elapsedSec / 60
+                                    val secs = elapsedSec % 60
                                     Text(
-                                        text = "LIVE CAM",
-                                        color = ScoreGreen,
+                                        text = if (isRecordingVideo) {
+                                            String.format(Locale.US, "REC %02d:%02d", mins, secs)
+                                        } else if (useFrontCamera) {
+                                            "FRONT CAM"
+                                        } else {
+                                            "REAR CAM"
+                                        },
+                                        color = if (isRecordingVideo) ScoreRose else ScoreGreen,
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
+                                }
+                            }
+                        } else if (!hasCamPermission) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Videocam,
+                                    contentDescription = "Camera permission needed",
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(30.dp)
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Camera Needed",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                FilledTonalButton(
+                                    onClick = onRequestCameraAndMicPermissions,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("interview_grant_camera_button")
+                                ) {
+                                    Text("Enable Cam", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
                         } else {
@@ -875,7 +1161,7 @@ private fun InterviewLiveSessionView(
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = "You (Camera Active)",
+                                    text = "You (Camera Ready)",
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold
@@ -895,41 +1181,75 @@ private fun InterviewLiveSessionView(
                         }
                     }
 
-                    // Camera & Mic toggles in corner
+                    // Camera, Flip & Mic toggles in corner (48dp touch targets)
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            .padding(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Surface(
+                        if (hasCamPermission && isCameraEnabled && !isRecordingVideo) {
+                            IconButton(
+                                onClick = onSwitchCameraLens,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("interview_switch_camera_button")
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.6f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Cameraswitch,
+                                        contentDescription = "Switch front or rear camera",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onToggleCamera,
                             modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { onToggleCamera() },
-                            color = if (isCameraEnabled) Color.Black.copy(alpha = 0.6f) else ScoreRose
+                                .size(48.dp)
+                                .testTag("interview_toggle_camera_button")
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isCameraEnabled) Color.Black.copy(alpha = 0.6f) else ScoreRose),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
                                     imageVector = if (isCameraEnabled) Icons.Default.Videocam else Icons.Default.VideocamOff,
-                                    contentDescription = null,
+                                    contentDescription = if (isCameraEnabled) "Disable camera" else "Enable camera",
                                     tint = Color.White,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
 
-                        Surface(
+                        IconButton(
+                            onClick = onToggleMic,
                             modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { onToggleMic() },
-                            color = if (!isMicMuted) Color.Black.copy(alpha = 0.6f) else ScoreRose
+                                .size(48.dp)
+                                .testTag("interview_toggle_mic_button")
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(if (!isMicMuted) Color.Black.copy(alpha = 0.6f) else ScoreRose),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
                                     imageVector = if (!isMicMuted) Icons.Default.Mic else Icons.Default.MicOff,
-                                    contentDescription = null,
+                                    contentDescription = if (!isMicMuted) "Mute microphone" else "Unmute microphone",
                                     tint = Color.White,
                                     modifier = Modifier.size(16.dp)
                                 )
@@ -979,11 +1299,60 @@ private fun InterviewLiveSessionView(
             }
         }
 
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Front-Camera Video Response Recorder Control Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = { toggleVideoRecording() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("video_record_toggle_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isRecordingVideo) ScoreRose else SalaryPurple
+                )
+            ) {
+                Icon(
+                    imageVector = if (isRecordingVideo) Icons.Default.Stop else Icons.Default.FiberManualRecord,
+                    contentDescription = if (isRecordingVideo) "Stop Video Recording" else "Record Video Answer",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isRecordingVideo) {
+                        String.format(Locale.US, "Stop Video (%02d:%02d)", elapsedSec / 60, elapsedSec % 60)
+                    } else {
+                        "Record Front-Cam Video Answer"
+                    },
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Recorded Video Clip & Gemini Style & Clarity Feedback Panel
+        VideoInterviewFeedbackSection(
+            recordedClip = recordedVideoClip,
+            evaluationState = videoEvaluationState,
+            isRecording = isRecordingVideo,
+            onAnalyzeClip = {
+                recordedVideoClip?.let(onAnalyzeRecordedVideo)
+            },
+            onDiscardOrRerecord = onDiscardVideoClip
+        )
+
         Spacer(modifier = Modifier.height(12.dp))
 
         // Candidate Answer Area
         Text(
-            text = "Your Answer (Voice or Text):",
+            text = "Your Answer (Video Transcript, Voice, or Text):",
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface
@@ -996,9 +1365,9 @@ private fun InterviewLiveSessionView(
             onValueChange = onAnswerTextChange,
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
+                .heightIn(min = 110.dp, max = 180.dp)
                 .testTag("candidate_answer_input"),
-            placeholder = { Text("Speak using microphone or type your response here...") },
+            placeholder = { Text("Record a front-camera video response, speak using mic, or type your response...") },
             shape = RoundedCornerShape(14.dp)
         )
 
@@ -1038,6 +1407,7 @@ private fun InterviewLiveSessionView(
                 Icon(imageVector = Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
             }
         }
+        Spacer(modifier = Modifier.height(16.dp))
     }
 }
 
@@ -1078,6 +1448,7 @@ private fun InterviewReportView(
     report: InterviewEvaluationReport,
     questions: List<InterviewQuestion> = emptyList(),
     interviewHistory: List<InterviewSessionRecord> = emptyList(),
+    sessionVideoFeedbacks: List<VideoInterviewFeedback> = emptyList(),
     targetRole: String,
     onRestart: () -> Unit,
     onFinish: () -> Unit
@@ -1085,7 +1456,8 @@ private fun InterviewReportView(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
+            .padding(16.dp)
+            .testTag("interview_report_lazy_list"),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // Overall Score Card
@@ -1165,6 +1537,42 @@ private fun InterviewReportView(
         if (interviewHistory.isNotEmpty()) {
             item {
                 InterviewHistoryProgressChart(sessions = interviewHistory)
+            }
+        }
+
+        if (sessionVideoFeedbacks.isNotEmpty()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("interview_report_video_feedback_section"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Gemini Video Response Coaching (${sessionVideoFeedbacks.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    sessionVideoFeedbacks.forEachIndexed { idx, videoFeedback ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("report_video_feedback_item_$idx"),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (videoFeedback.evaluatedQuestion.isNotBlank()) {
+                                Text(
+                                    text = "Recorded Q: ${videoFeedback.evaluatedQuestion}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            VideoStyleAndClarityResultCard(feedback = videoFeedback)
+                        }
+                    }
+                }
             }
         }
 
@@ -1323,5 +1731,88 @@ private fun ScorePillar(title: String, score: String, color: Color) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(text = score, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = color)
         Text(text = title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun RecentVideoCoachingCard(
+    feedback: VideoInterviewFeedback,
+    totalClipsEvaluated: Int
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("prep_recent_video_coaching_card"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Videocam,
+                        contentDescription = null,
+                        tint = SalaryPurple,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Latest Gemini Video Feedback",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SalaryPurpleContainer
+                ) {
+                    Text(
+                        text = "${feedback.overallScore}/100 • $totalClipsEvaluated clip(s)",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = SalaryPurple,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (feedback.evaluatedQuestion.isNotBlank()) {
+                Text(
+                    text = feedback.evaluatedQuestion,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                ScorePillar("Style", "${feedback.communicationStyleScore}%", SalaryPurple)
+                ScorePillar("Clarity", "${feedback.clarityScore}%", ScoreGreen)
+                ScorePillar("Pacing", "${feedback.pacingAndStructureScore}%", MaterialTheme.colorScheme.primary)
+                ScorePillar("Presence", "${feedback.confidenceAndPresenceScore}%", ScoreAmber)
+            }
+
+            feedback.improvementTips.firstOrNull()?.let { topTip ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ScoreAmberContainer.copy(alpha = 0.4f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Next Focus: $topTip",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+        }
     }
 }

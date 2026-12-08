@@ -55,9 +55,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
+import android.widget.Toast
+import com.example.data.model.CourseRecommendation
 import com.example.data.repository.RoleResumeAnalyzerEngine
 import com.example.data.repository.RoleResumeAnalyzerEngine.TargetJobRequirementsComparison
 import com.example.ui.ResumeViewModel
+import com.example.ui.components.CourseRecommendationsSection
 import com.example.ui.components.RecommendedSkillMaterialListItem
 import com.example.ui.components.ThemeToggleButton
 import com.example.ui.theme.ScoreAmber
@@ -70,11 +74,18 @@ fun RecommendedSkillsScreen(
     viewModel: ResumeViewModel,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val parsedResume by viewModel.parsedResumeState.collectAsState()
     val resumeText by viewModel.resumeInputText.collectAsState()
     val userSkills by viewModel.userSkillSetForGap.collectAsState()
     val selectedTargetTitles by viewModel.recommendedTargetJobTitles.collectAsState()
     val availableTargetTitles by viewModel.availableTargetJobTitles.collectAsState()
+    val recommendedCourses by viewModel.recommendedCourses.collectAsState()
+    val isCoursesLoading by viewModel.isCoursesLoading.collectAsState()
+    val courseSource by viewModel.courseRecommendationSource.collectAsState()
+    val courseError by viewModel.courseRecommendationError.collectAsState()
+    val savedCourseIds by viewModel.savedCourseIds.collectAsState()
+    val completedCourseSkills by viewModel.completedCourseSkills.collectAsState()
 
     val effectiveParsedSkills = remember(parsedResume, userSkills) {
         (parsedResume?.technicalSkills.orEmpty() +
@@ -93,6 +104,24 @@ fun RecommendedSkillsScreen(
         )
     }
 
+    val gapMatchedCourses = remember(comparison, recommendedCourses) {
+        val gapNames = comparison.recommendedSkillsToLearn.map { it.skillName }
+        if (recommendedCourses.isNotEmpty() && gapNames.none { gap ->
+                recommendedCourses.none { it.skillCovered.equals(gap, true) }
+            }
+        ) {
+            recommendedCourses
+        } else {
+            val primaryRole = comparison.targetJobTitles.firstOrNull() ?: "Software Engineer"
+            val curated = RoleResumeAnalyzerEngine.getRoleMatchedCourses(
+                targetRole = primaryRole,
+                skillGaps = gapNames,
+                matchedSkills = comparison.matchedSkills
+            )
+            (curated + recommendedCourses).distinctBy { "${it.courseName.lowercase()}_${it.platform.lowercase()}" }.take(6)
+        }
+    }
+
     RecommendedSkillsScreenContent(
         comparison = comparison,
         availableTargetTitles = availableTargetTitles,
@@ -100,6 +129,24 @@ fun RecommendedSkillsScreen(
         onToggleTargetTitle = { viewModel.toggleTargetJobTitleForComparison(it) },
         onAddCustomTargetTitle = { viewModel.addTargetJobTitleForComparison(it) },
         onMarkSkillLearned = { viewModel.markRecommendedSkillAsLearned(it) },
+        recommendedCourses = gapMatchedCourses,
+        isCoursesLoading = isCoursesLoading,
+        courseSourceLabel = courseSource,
+        courseErrorMessage = courseError,
+        savedCourseIds = savedCourseIds,
+        completedCourseSkills = completedCourseSkills,
+        onRefreshCourses = {
+            val primaryRole = comparison.targetJobTitles.firstOrNull() ?: "Software Engineer"
+            viewModel.loadCoursesForGaps(
+                targetRole = primaryRole,
+                skillGaps = comparison.recommendedSkillsToLearn.map { it.skillName }
+            )
+        },
+        onToggleSaveCourse = { course -> viewModel.toggleSaveCourse(course.id) },
+        onCompleteCourseSkill = { course ->
+            viewModel.completeCourseAndApplySkill(course)
+            Toast.makeText(context, "Added ${course.skillCovered} to your skill profile!", Toast.LENGTH_SHORT).show()
+        },
         onBack = onBack
     )
 }
@@ -113,6 +160,19 @@ fun RecommendedSkillsScreenContent(
     onToggleTargetTitle: (String) -> Unit,
     onAddCustomTargetTitle: (String) -> Unit,
     onMarkSkillLearned: (String) -> Unit,
+    recommendedCourses: List<CourseRecommendation> = RoleResumeAnalyzerEngine.getRoleMatchedCourses(
+        targetRole = comparison.targetJobTitles.firstOrNull() ?: "Software Engineer",
+        skillGaps = comparison.recommendedSkillsToLearn.map { it.skillName },
+        matchedSkills = comparison.matchedSkills
+    ),
+    isCoursesLoading: Boolean = false,
+    courseSourceLabel: String = "Curated Benchmark Catalog",
+    courseErrorMessage: String? = null,
+    savedCourseIds: Set<String> = emptySet(),
+    completedCourseSkills: Set<String> = emptySet(),
+    onRefreshCourses: (() -> Unit)? = null,
+    onToggleSaveCourse: ((CourseRecommendation) -> Unit)? = null,
+    onCompleteCourseSkill: ((CourseRecommendation) -> Unit)? = null,
     onBack: () -> Unit
 ) {
     var customRoleInput by remember { mutableStateOf("") }
@@ -347,6 +407,25 @@ fun RecommendedSkillsScreenContent(
                                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
                             )
                         }
+                    }
+                }
+
+                if (recommendedCourses.isNotEmpty() || onRefreshCourses != null) {
+                    item(key = "recommended_courses_and_certs") {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        CourseRecommendationsSection(
+                            courses = recommendedCourses,
+                            targetRole = comparison.targetJobTitles.firstOrNull() ?: "Target Role",
+                            missingSkills = comparison.recommendedSkillsToLearn.map { it.skillName },
+                            isLoading = isCoursesLoading,
+                            sourceLabel = courseSourceLabel,
+                            errorMessage = courseErrorMessage,
+                            savedCourseIds = savedCourseIds,
+                            completedSkills = completedCourseSkills,
+                            onRefresh = onRefreshCourses,
+                            onToggleSave = onToggleSaveCourse,
+                            onMarkSkillCovered = onCompleteCourseSkill
+                        )
                     }
                 }
             }

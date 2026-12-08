@@ -27,11 +27,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.ResumeAnalysisResult
 import com.example.ui.ResumeViewModel
+import com.example.ui.components.CareerProgressTrackerCard
 import com.example.ui.components.InterviewHistoryProgressChart
 import com.example.ui.components.ResumeDiffViewerCard
 import com.example.ui.components.ResumeHistory
@@ -54,11 +55,12 @@ fun ResumeHistoryScreen(
     onBack: () -> Unit,
     onSelectAnalysis: (ResumeAnalysisResult) -> Unit
 ) {
-    val savedAnalyses by viewModel.savedAnalyses.collectAsState()
-    val savedParsedResumes by viewModel.savedParsedResumes.collectAsState()
-    val resumeVersions by viewModel.resumeVersions.collectAsState()
-    val interviewHistory by viewModel.interviewHistory.collectAsState()
-    val currentResumeDraft by viewModel.resumeInputText.collectAsState()
+    val savedAnalyses by viewModel.savedAnalyses.collectAsStateWithLifecycle()
+    val salaryHistory by viewModel.salaryEstimateHistory.collectAsStateWithLifecycle()
+    val savedParsedResumes by viewModel.savedParsedResumes.collectAsStateWithLifecycle()
+    val resumeVersions by viewModel.resumeVersions.collectAsStateWithLifecycle()
+    val interviewHistory by viewModel.interviewHistory.collectAsStateWithLifecycle()
+    val currentResumeDraft by viewModel.resumeInputText.collectAsStateWithLifecycle()
     var showClearConfirmDialog by remember { mutableStateOf(false) }
 
     BackHandler {
@@ -122,6 +124,17 @@ fun ResumeHistoryScreen(
                 viewModel = viewModel,
                 onSelectAnalysis = onSelectAnalysis,
                 onSelectParsedResume = { onBack() }
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            CareerProgressTrackerCard(
+                analyses = savedAnalyses,
+                salaryHistory = salaryHistory,
+                onDeleteSalaryRecord = { id -> viewModel.deleteSalaryEstimateRecord(id) },
+                onClearSalaryHistory = { viewModel.clearSalaryEstimateHistory() },
+                onSelectAnalysis = onSelectAnalysis,
+                onSelectSalaryRecord = { record ->
+                    viewModel.applySavedSalaryEstimate(record)
+                }
             )
             Spacer(modifier = Modifier.height(16.dp))
             SkillTrendRadarChartCard(

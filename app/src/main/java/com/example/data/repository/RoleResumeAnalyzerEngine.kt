@@ -8,11 +8,13 @@ import com.example.data.model.OptimizedResumeTemplate
 import com.example.data.model.ParsedResumeData
 import com.example.data.model.ResumeAnalysisResult
 import com.example.data.model.ResumeImprovement
+import com.example.data.model.RoleSalaryComparisonItem
 import com.example.data.model.SalaryEstimation
 import com.example.data.model.ScoreBreakdown
 import com.example.data.model.SkillStrength
 import com.example.data.model.SkillWeakness
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /**
  * Domain- & Resume-aware analyzer engine.
@@ -1031,84 +1033,617 @@ object RoleResumeAnalyzerEngine {
             ""
         }
         val locationSummary = if (location.isNotBlank()) " in $location ($geoTier)" else ""
+        val p25Sal = minSal + ((medSal - minSal) * 0.45).roundToInt()
+        val p75Sal = medSal + ((maxSal - medSal) * 0.50).roundToInt()
+        val recommendedRoles = recommendAdjacentRolesForResume(
+            resumeText = combinedContext,
+            targetRole = roleDisplay,
+            resumeJobTitles = resumeJobTitles,
+            explicitSkills = skills
+        )
+        val roleComparisons = buildRoleSalaryComparisons(
+            role = roleDisplay,
+            experienceLevel = effectiveExp,
+            skills = skills,
+            recommendedRoles = recommendedRoles,
+            resumeText = combinedContext,
+            resumeJobTitles = resumeJobTitles,
+            location = location
+        )
+        val matchedCount = skills.count { s ->
+            profile.benchmarkSkills.any { it.equals(s, true) || it.contains(s, true) || s.contains(it, true) }
+        }
+        val fitScore = (58 + (matchedCount * 8) + skills.size.coerceAtMost(6) * 2).coerceIn(55, 96)
 
         return SalaryEstimation(
             currency = "USD",
             minSalary = minSal,
+            percentile25Salary = p25Sal,
             medianSalary = medSal,
+            percentile75Salary = p75Sal,
             maxSalary = maxSal,
             demandLevel = if (skills.size >= 5) "Very High Demand" else "High Demand",
+            yoyTrendPercent = "+5.8% YoY",
             topPayingSkills = (skills.filter { s ->
                 profile.benchmarkSkills.any { it.equals(s, true) || it.contains(s, true) }
             }.take(2) + profile.topPaySkills).distinct().take(3),
             salaryBoostPotential = profile.salaryBoostTip,
-            marketInsight = "Estimated for $roleDisplay at $effectiveExp$locationSummary within ${profile.displaySector}.$titlesSummary"
+            marketInsight = "Estimated for $roleDisplay at $effectiveExp$locationSummary within ${profile.displaySector}.$titlesSummary",
+            marketTrendDrivers = listOf(
+                "Strong 2026 hiring demand for ${profile.topPaySkills.take(2).joinToString(" & ")} in ${profile.displaySector}",
+                "$geoTier pay band adjustment across remote & hybrid roles"
+            ),
+            dataTimestampLabel = "2026 Role & Resume Market Benchmark",
+            roleBenchmarks = roleComparisons,
+            resumeSkillFitScore = fitScore,
+            recommendedRolesAnalyzed = recommendedRoles,
+            modelUsed = "Market Benchmark Engine"
         )
     }
 
     /**
-     * Generates role-specific JobOpportunities for Tab 6 fallback / enrichment.
+     * Derives 3-4 realistic recommended job roles tailored to the user's target role, resume titles, and extracted skills.
      */
-    fun getRoleMatchedJobOpportunities(resumeText: String, targetRole: String): List<JobOpportunity> {
-        val domain = detectRoleDomain(targetRole, resumeText)
-        val profile = domainProfiles[domain]!!
-        val role = targetRole.trim().ifBlank { profile.companies.first().roleTemplate }
-        val foundSkills = profile.benchmarkSkills.filter { skillMatchesText(it, resumeText) }
+    fun recommendAdjacentRolesForResume(
+        resumeText: String,
+        targetRole: String,
+        resumeJobTitles: List<String> = emptyList(),
+        explicitSkills: List<String> = emptyList()
+    ): List<String> {
+        val combined = (listOf(targetRole, resumeText) + resumeJobTitles + explicitSkills).joinToString(" ")
+        val primaryDomain = detectRoleDomain(targetRole, combined)
+        val primaryProfile = domainProfiles[primaryDomain]!!
+        val candidates = linkedSetOf<String>()
 
-        return profile.companies.mapIndexed { idx, seed ->
-            val overlap = seed.focusSkills.filter { skillMatchesText(it, resumeText) || foundSkills.any { f -> f.equals(it, true) } }
-            val matchScore = (74 + overlap.size * 5 - (idx * 2)).coerceIn(68, 96)
-            val displayRole = if (idx == 0 && targetRole.isNotBlank()) role else seed.roleTemplate
-            JobOpportunity(
-                jobTitle = displayRole,
-                companyName = seed.name,
-                location = seed.location,
-                salaryEstimate = "$${(profile.defaultMinSalary / 1000) + (idx * 5)}k - $${(profile.defaultMaxSalary / 1000)}k",
-                matchRate = matchScore,
-                matchReason = "${seed.hiringNote} Overlap with your profile: ${(overlap.ifEmpty { seed.focusSkills.take(2) }).joinToString(", ")}.",
-                keySkills = seed.focusSkills,
-                applySearchQuery = "${seed.name} careers $displayRole"
+        if (targetRole.isNotBlank()) candidates.add(targetRole.trim())
+        resumeJobTitles.forEach { title ->
+            val clean = title.trim()
+            if (clean.isNotBlank()) candidates.add(clean)
+        }
+        primaryProfile.companies.take(3).forEach { seed ->
+            if (seed.roleTemplate.isNotBlank()) candidates.add(seed.roleTemplate.trim())
+        }
+
+        return candidates.toList().distinctBy { it.lowercase() }.take(4)
+    }
+
+    /**
+     * Compares expected compensation bands, skill overlap, and upskill premiums across recommended job roles.
+     */
+    fun buildRoleSalaryComparisons(
+        role: String,
+        experienceLevel: String,
+        skills: List<String>,
+        recommendedRoles: List<String>,
+        resumeText: String = "",
+        resumeJobTitles: List<String> = emptyList(),
+        location: String = "United States (Remote)"
+    ): List<RoleSalaryComparisonItem> {
+        val roleList = (listOf(role) + recommendedRoles)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .ifEmpty {
+                recommendAdjacentRolesForResume(resumeText, role, resumeJobTitles, skills)
+            }
+            .take(4)
+
+        val (geoMultiplier, _) = locationCompensationMultiplier(location)
+        val expLower = experienceLevel.lowercase()
+        val expMultiplier = when {
+            expLower.containsAny("executive", "director", "vp") -> 1.34
+            expLower.containsAny("lead", "principal", "staff", "9+") -> 1.22
+            expLower.containsAny("senior", "6-8") -> 1.10
+            expLower.containsAny("entry", "junior", "0-2") -> 0.78
+            else -> 1.0
+        }
+
+        return roleList.mapIndexed { idx, roleTitle ->
+            val domain = detectRoleDomain(roleTitle, "$resumeText ${skills.joinToString(" ")}")
+            val profile = domainProfiles[domain]!!
+            val titlePremium = when {
+                roleTitle.containsAny("principal", "staff", "director", "architect", "lead") -> 1.10
+                roleTitle.containsAny("senior", "sr.") -> 1.03
+                roleTitle.containsAny("junior", "associate", "entry") -> 0.84
+                else -> 1.0
+            }
+            val matched = profile.benchmarkSkills.filter { bench ->
+                skillMatchesText(bench, resumeText) || skills.any { s ->
+                    s.equals(bench, true) || s.contains(bench, true) || bench.contains(s, true)
+                }
+            }.ifEmpty { skills.take(3) }.distinct().take(4)
+            val missingPremium = (profile.topPaySkills + profile.benchmarkSkills)
+                .filter { candidate -> matched.none { it.equals(candidate, true) } }
+                .distinct()
+                .take(2)
+            val skillPremium = 1.0 + (matched.size.coerceAtMost(6) * 0.015)
+            val factor = expMultiplier * geoMultiplier * titlePremium * skillPremium
+            val minSal = (((profile.defaultMinSalary * factor) / 1000.0).roundToInt() * 1000)
+            val medSal = (((profile.defaultMedianSalary * factor) / 1000.0).roundToInt() * 1000)
+            val maxSal = (((profile.defaultMaxSalary * factor) / 1000.0).roundToInt() * 1000)
+            val fitScore = (64 + (matched.size * 7) - (idx * 2)).coerceIn(58, 97)
+            val yoyDelta = when {
+                roleTitle.containsAny("ai", "ml", "machine learning", "cloud", "security", "staff") -> "+7.6% YoY"
+                else -> "+5.4% YoY"
+            }
+            RoleSalaryComparisonItem(
+                roleTitle = roleTitle,
+                matchScore = fitScore,
+                minSalary = minSal,
+                medianSalary = medSal,
+                maxSalary = maxSal,
+                yoyTrendPercent = yoyDelta,
+                demandLevel = if (fitScore >= 82) "Very High Demand" else "High Demand",
+                matchedSkills = matched,
+                premiumSkillsToAdd = missingPremium,
+                compensationSummary = "${matched.size} resume skills match ${profile.displaySector} bands" +
+                    if (missingPremium.isNotEmpty()) "; adding ${missingPremium.joinToString(" & ")} boosts top-quartile pay." else "."
             )
         }
     }
 
     /**
-     * Generates role- and gap-specific courses rather than generic defaults.
+     * Generates role-specific JobOpportunities calibrated to the user's explicit skills and experience level
+     * for offline fallback or enrichment.
      */
-    fun getRoleMatchedCourses(targetRole: String, skillGaps: List<String>): List<CourseRecommendation> {
-        val domain = detectRoleDomain(targetRole, skillGaps.joinToString(" "))
+    fun getRoleMatchedJobOpportunities(
+        resumeText: String,
+        targetRole: String,
+        resumeSkills: List<String> = emptyList(),
+        experienceLevel: String = ""
+    ): List<JobOpportunity> {
+        val domain = detectRoleDomain(targetRole, resumeText)
         val profile = domainProfiles[domain]!!
-        val targetGaps = (skillGaps + profile.benchmarkSkills).distinct().take(5)
+        val role = targetRole.trim().ifBlank { profile.companies.first().roleTemplate }
+        val resolvedSkills = (resumeSkills + extractGeneralSkills(resumeText) + profile.benchmarkSkills.filter { skillMatchesText(it, resumeText) })
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
 
-        val platforms = listOf("Coursera", "Google Skillshop", "Microsoft Learn", "freeCodeCamp", "edX", "Udemy")
-        return targetGaps.mapIndexed { idx, gap ->
-            val cleanGap = gap.substringBefore("(").trim()
-            val platform = when {
-                cleanGap.containsAny("Google", "GCP", "BigQuery", "Android", "Ads") -> "Google Skillshop"
+        val expLower = experienceLevel.lowercase()
+        val expLabel = experienceLevel.trim().ifBlank { "Mid-Senior Level" }
+        val salaryMultiplier = when {
+            expLower.contains("executive") || expLower.contains("director") || expLower.contains("vp") -> 1.38
+            expLower.contains("lead") || expLower.contains("principal") || expLower.contains("staff") || expLower.contains("9+") -> 1.26
+            expLower.contains("senior") || expLower.contains("6-8") -> 1.12
+            expLower.contains("entry") || expLower.contains("junior") || expLower.contains("0-2") -> 0.78
+            else -> 1.0
+        }
+        val seniorityTag = when {
+            expLower.contains("executive") || expLower.contains("director") -> "Director"
+            expLower.contains("lead") || expLower.contains("principal") || expLower.contains("staff") || expLower.contains("9+") -> "Staff / Lead"
+            expLower.contains("senior") || expLower.contains("6-8") -> "Senior"
+            expLower.contains("entry") || expLower.contains("junior") || expLower.contains("0-2") -> "Associate"
+            else -> ""
+        }
+
+        return profile.companies.mapIndexed { idx, seed ->
+            val overlap = seed.focusSkills.filter { focus ->
+                skillMatchesText(focus, resumeText) || resolvedSkills.any { s ->
+                    s.equals(focus, true) || s.contains(focus, true) || focus.contains(s, true)
+                }
+            }
+            val missing = seed.focusSkills.filter { focus ->
+                overlap.none { it.equals(focus, true) }
+            }.take(2)
+            val matchScore = (70 + overlap.size * 6 - (idx * 2)).coerceIn(66, 96)
+            val baseRole = if (idx == 0 && targetRole.isNotBlank()) role else seed.roleTemplate
+            val displayRole = if (seniorityTag.isNotBlank() &&
+                !baseRole.contains(seniorityTag, ignoreCase = true) &&
+                !baseRole.contains("Senior", true) &&
+                !baseRole.contains("Junior", true) &&
+                !baseRole.contains("Staff", true) &&
+                !baseRole.contains("Lead", true) &&
+                !baseRole.contains("Director", true)
+            ) {
+                "$seniorityTag $baseRole"
+            } else {
+                baseRole
+            }
+            val minK = ((profile.defaultMinSalary * salaryMultiplier) / 1000.0).roundToInt() + (idx * 4)
+            val maxK = ((profile.defaultMaxSalary * salaryMultiplier) / 1000.0).roundToInt() + (idx * 4)
+            val highlightedSkills = (overlap + resolvedSkills.take(3)).distinctBy { it.lowercase() }.take(4)
+                .ifEmpty { seed.focusSkills }
+            val inferredWorkplace = when {
+                seed.location.contains("Hybrid", ignoreCase = true) -> "Hybrid"
+                idx == 4 && seed.location.contains(",") -> "On-site"
+                seed.location.contains("Remote", ignoreCase = true) -> "Remote"
+                else -> "On-site"
+            }
+            val cleanedLocation = if (inferredWorkplace == "On-site") {
+                seed.location.replace(" / Remote", "").replace(" / Hybrid", "")
+            } else {
+                seed.location
+            }
+            val jobTypeLabel = when (idx) {
+                3 -> "Contract"
+                else -> "Full-time"
+            }
+            JobOpportunity(
+                jobTitle = displayRole,
+                companyName = seed.name,
+                location = cleanedLocation,
+                salaryEstimate = "$${minK}k - $${maxK}k",
+                matchRate = matchScore,
+                matchReason = "${seed.hiringNote} Tailored for $expLabel ($inferredWorkplace • $jobTypeLabel); matched skills: ${highlightedSkills.take(3).joinToString(", ")}.",
+                keySkills = highlightedSkills,
+                applySearchQuery = "${seed.name} careers $displayRole",
+                experienceLevelFit = expLabel,
+                missingSkillsToBridge = missing,
+                jobType = jobTypeLabel,
+                workplaceMode = inferredWorkplace
+            )
+        }
+    }
+
+    /**
+     * Extracts concrete skill gaps from role benchmarks + parsed weakness skills,
+     * stripping out prose weakness descriptions so course searches stay strictly skill-focused.
+     */
+    fun extractCleanSkillGaps(
+        targetRole: String,
+        resumeText: String,
+        explicitUserSkills: List<String> = emptyList(),
+        weaknesses: List<SkillWeakness> = emptyList()
+    ): List<String> {
+        val benchmarkProfile = getIndustryBenchmarkProfile(
+            targetRoleHint = targetRole,
+            resumeText = resumeText,
+            explicitUserSkills = explicitUserSkills
+        )
+        val benchmarkMissing = benchmarkProfile.industryBenchmarks
+            .filter { !it.isMatched }
+            .map { it.skillName.trim() }
+
+        val parsedFromWeaknesses = weaknesses.flatMap { weakness ->
+            val area = weakness.area.trim()
+            when {
+                area.contains(":") -> {
+                    area.substringAfter(":")
+                        .split(",", ";", "|", "•")
+                        .map { it.trim() }
+                        .filter { it.length in 2..36 }
+                }
+                area.length <= 32 &&
+                    !area.containsAny("absence", "passive", "missing targeted", "under-detailed", "phrasing", "formatting") -> {
+                    listOf(area)
+                }
+                else -> emptyList()
+            }
+        }
+
+        val combined = (benchmarkMissing + parsedFromWeaknesses)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+
+        return combined.ifEmpty {
+            benchmarkProfile.industryBenchmarks.take(4).map { it.skillName }
+        }
+    }
+
+    private data class CuratedLearningSeed(
+        val keywords: List<String>,
+        val courseName: String,
+        val platform: String,
+        val level: String,
+        val isFree: Boolean,
+        val priceBadge: String,
+        val recommendationType: String,
+        val certificationName: String,
+        val certificationQuery: String,
+        val estimatedDuration: String,
+        val descriptionTemplate: String
+    )
+
+    private val curatedLearningCatalog: List<CuratedLearningSeed> = listOf(
+        CuratedLearningSeed(
+            keywords = listOf("kotlin", "coroutines", "jetpack compose", "android", "room", "hilt", "mvvm"),
+            courseName = "Meta Android Developer & Jetpack Compose Track",
+            platform = "Coursera",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free to Audit",
+            recommendationType = "Certification",
+            certificationName = "Meta Android Developer Professional Certificate",
+            certificationQuery = "https://www.coursera.org/professional-certificates/meta-android-developer",
+            estimatedDuration = "6 weeks • 5 hrs/wk",
+            descriptionTemplate = "Master Kotlin, Jetpack Compose UI, Coroutines concurrency, and offline Room persistence with graded Android capstone apps."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("firebase", "app check", "firestore", "gcp", "google cloud", "bigquery"),
+            courseName = "Google Cloud & Firebase Modern App Architecture",
+            platform = "Google Skillshop",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free",
+            recommendationType = "Certification",
+            certificationName = "Google Cloud Associate Cloud Engineer",
+            certificationQuery = "https://cloud.google.com/learn/certification/cloud-engineer",
+            estimatedDuration = "5 weeks • 4 hrs/wk",
+            descriptionTemplate = "Hands-on labs covering cloud authentication, real-time NoSQL persistence, BigQuery telemetry, and serverless deployment."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("pytorch", "tensorflow", "transformers", "llm", "rag", "mlflow", "deep learning", "machine learning"),
+            courseName = "Generative AI with Large Language Models & RAG",
+            platform = "DeepLearning.AI",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free to Audit",
+            recommendationType = "Certification",
+            certificationName = "DeepLearning.AI Generative AI & TensorFlow Credential",
+            certificationQuery = "https://www.coursera.org/specializations/deep-learning",
+            estimatedDuration = "4 weeks • 6 hrs/wk",
+            descriptionTemplate = "Build production LLM fine-tuning, retrieval-augmented generation (RAG), and model evaluation pipelines using Python and PyTorch."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("aws", "aws security", "serverless", "lambda", "ec2"),
+            courseName = "AWS Cloud Architecting & Production Workloads",
+            platform = "AWS Skill Builder",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free Tier",
+            recommendationType = "Certification",
+            certificationName = "AWS Certified Solutions Architect – Associate (SAA-C03)",
+            certificationQuery = "https://aws.amazon.com/certification/certified-solutions-architect-associate/",
+            estimatedDuration = "6 weeks • 5 hrs/wk",
+            descriptionTemplate = "Design resilient, secure, multi-region AWS architectures with IAM least privilege, VPC routing, and managed compute."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("kubernetes", "docker", "helm", "prometheus", "ci/cd", "github actions", "terraform"),
+            courseName = "Kubernetes Cluster Administration & GitOps Delivery",
+            platform = "CNCF / Linux Foundation",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free Course / Paid Exam",
+            recommendationType = "Certification",
+            certificationName = "Certified Kubernetes Administrator (CKA) & Terraform Associate",
+            certificationQuery = "https://training.linuxfoundation.org/certification/certified-kubernetes-administrator-cka/",
+            estimatedDuration = "6 weeks • 6 hrs/wk",
+            descriptionTemplate = "Configure containerized workloads, automated CI/CD pipelines, Infrastructure-as-Code with Terraform, and Prometheus observability."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("azure", "power bi", "c#", ".net"),
+            courseName = "Microsoft Cloud & Power BI Analytics Path",
+            platform = "Microsoft Learn",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free",
+            recommendationType = "Certification",
+            certificationName = "Microsoft Certified: Power BI Data Analyst / Azure Associate",
+            certificationQuery = "https://learn.microsoft.com/en-us/credentials/",
+            estimatedDuration = "4 weeks • 4 hrs/wk",
+            descriptionTemplate = "Self-paced interactive Microsoft Learn modules with sandbox labs preparing directly for official role-based credentials."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("sql", "dbt", "snowflake", "tableau", "looker", "statistics", "a/b testing"),
+            courseName = "Google Data Analytics & Modern SQL Warehousing",
+            platform = "Coursera",
+            level = "Beginner to Intermediate",
+            isFree = true,
+            priceBadge = "Free to Audit",
+            recommendationType = "Certification",
+            certificationName = "Google Data Analytics Professional Certificate / SnowPro Core",
+            certificationQuery = "https://www.coursera.org/professional-certificates/google-data-analytics",
+            estimatedDuration = "5 weeks • 5 hrs/wk",
+            descriptionTemplate = "Strengthen SQL transformations, dbt modeling, statistical A/B experimentation, and executive BI dashboarding."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("typescript", "react", "next.js", "javascript", "graphql", "tailwind", "accessibility", "html5", "css3"),
+            courseName = "Full Stack TypeScript, React & Accessibility Mastery",
+            platform = "freeCodeCamp",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free",
+            recommendationType = "Certification",
+            certificationName = "freeCodeCamp Front End Development Libraries Certification",
+            certificationQuery = "https://www.freecodecamp.org/learn/front-end-development-libraries/",
+            estimatedDuration = "5 weeks • 5 hrs/wk",
+            descriptionTemplate = "Build accessible, typed React/Next.js applications with automated testing and modern GraphQL/REST API integration."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("siem", "iam", "zero trust", "penetration testing", "soc", "network security", "cissp"),
+            courseName = "Google Cybersecurity & Zero-Trust Operations",
+            platform = "Coursera",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free to Audit",
+            recommendationType = "Certification",
+            certificationName = "Google Cybersecurity Professional Certificate & CompTIA Security+",
+            certificationQuery = "https://www.coursera.org/professional-certificates/google-cybersecurity",
+            estimatedDuration = "6 weeks • 5 hrs/wk",
+            descriptionTemplate = "Practice SIEM log investigation, IAM hardening, threat hunting, and incident response playbooks mapped to Security+ domains."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("python", "java", "go", "postgresql", "redis", "kafka", "node.js", "rest apis", "unit testing", "system design"),
+            courseName = "Distributed Systems & Scalable Backend Engineering",
+            platform = "edX",
+            level = "Intermediate to Advanced",
+            isFree = true,
+            priceBadge = "Free to Audit",
+            recommendationType = "Specialization Track",
+            certificationName = "edX Verified Certificate in Cloud & Distributed Systems",
+            certificationQuery = "https://www.edx.org/search?q=distributed+systems+verified+certificate",
+            estimatedDuration = "6 weeks • 6 hrs/wk",
+            descriptionTemplate = "Design fault-tolerant microservices, event streaming pipelines, caching layers, and automated test suites."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("product strategy", "roadmapping", "okr", "user research", "agile", "figma", "design systems"),
+            courseName = "Digital Product Management & UX Strategy Specialization",
+            platform = "Coursera",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free to Audit",
+            recommendationType = "Certification",
+            certificationName = "Google UX Design / UVA Digital Product Management Certificate",
+            certificationQuery = "https://www.coursera.org/specializations/uva-darden-digital-product-management",
+            estimatedDuration = "4 weeks • 4 hrs/wk",
+            descriptionTemplate = "Translate user research and KPI instrumentation into crisp product roadmaps, PRDs, and measurable design systems."
+        ),
+        CuratedLearningSeed(
+            keywords = listOf("seo", "google ads", "meta ads", "hubspot", "growth", "crm", "braze"),
+            courseName = "Omnichannel Growth Analytics & Paid Acquisition",
+            platform = "Google Skillshop",
+            level = "Intermediate",
+            isFree = true,
+            priceBadge = "Free",
+            recommendationType = "Certification",
+            certificationName = "Google Ads Measurement & HubSpot Inbound Certification",
+            certificationQuery = "https://skillshop.exceedlms.com/student/catalog/list?category_ids=53-google-ads",
+            estimatedDuration = "3 weeks • 4 hrs/wk",
+            descriptionTemplate = "Optimize conversion funnels, attribution modeling, lifecycle CRM automation, and ROI-driven paid acquisition campaigns."
+        )
+    )
+
+    fun buildPlatformSearchUrl(platform: String, query: String): String {
+        val encoded = try {
+            java.net.URLEncoder.encode(query, "UTF-8")
+        } catch (_: Exception) {
+            query.replace(" ", "+")
+        }
+        return when {
+            platform.contains("DeepLearning", true) -> "https://www.deeplearning.ai/courses/"
+            platform.contains("CNCF", true) || platform.contains("Linux Foundation", true) ->
+                "https://training.linuxfoundation.org/training/"
+            platform.contains("Google Skillshop", true) || platform.contains("Google", true) ->
+                "https://skillshop.exceedlms.com/student/catalog/browse?search=$encoded"
+            platform.contains("AWS", true) -> "https://explore.skillbuilder.aws/learn"
+            platform.contains("Microsoft", true) ->
+                "https://learn.microsoft.com/en-us/training/browse/?terms=$encoded"
+            platform.contains("freeCodeCamp", true) -> "https://www.freecodecamp.org/learn/"
+            platform.contains("edX", true) -> "https://www.edx.org/search?q=$encoded"
+            platform.contains("Udemy", true) -> "https://www.udemy.com/courses/search/?q=$encoded"
+            platform.contains("Coursera", true) -> "https://www.coursera.org/search?query=$encoded"
+            else -> "https://www.coursera.org/search?query=$encoded"
+        }
+    }
+
+    fun buildCertificationPortalUrl(platform: String, certificationName: String): String {
+        if (certificationName.isBlank()) return buildPlatformSearchUrl(platform, "professional certification")
+        val encoded = try {
+            java.net.URLEncoder.encode(certificationName, "UTF-8")
+        } catch (_: Exception) {
+            certificationName.replace(" ", "+")
+        }
+        return when {
+            certificationName.contains("Meta Android", true) ->
+                "https://www.coursera.org/professional-certificates/meta-android-developer"
+            certificationName.contains("Google Cloud", true) ->
+                "https://cloud.google.com/learn/certification"
+            certificationName.contains("AWS Certified", true) ->
+                "https://aws.amazon.com/certification/"
+            certificationName.contains("Microsoft Certified", true) ->
+                "https://learn.microsoft.com/en-us/credentials/"
+            certificationName.contains("Kubernetes", true) || certificationName.contains("CKA", true) ->
+                "https://training.linuxfoundation.org/certification/certified-kubernetes-administrator-cka/"
+            certificationName.contains("Terraform", true) ->
+                "https://developer.hashicorp.com/certifications/infrastructure-automation"
+            certificationName.contains("Google Cybersecurity", true) ->
+                "https://www.coursera.org/professional-certificates/google-cybersecurity"
+            certificationName.contains("Google Data Analytics", true) ->
+                "https://www.coursera.org/professional-certificates/google-data-analytics"
+            certificationName.contains("freeCodeCamp", true) ->
+                "https://www.freecodecamp.org/learn/"
+            platform.contains("Google", true) ->
+                "https://skillshop.exceedlms.com/student/catalog/browse?search=$encoded"
+            platform.contains("Coursera", true) || platform.contains("DeepLearning", true) ->
+                "https://www.coursera.org/search?query=$encoded"
+            platform.contains("edX", true) ->
+                "https://www.edx.org/search?q=$encoded"
+            else -> "https://www.google.com/search?q=$encoded+official+certification"
+        }
+    }
+
+    /**
+     * Generates personalized course AND certification recommendations mapped directly
+     * to the candidate's missing resume skill gaps and target role.
+     */
+    fun getRoleMatchedCourses(
+        targetRole: String,
+        skillGaps: List<String>,
+        matchedSkills: List<String> = emptyList(),
+        experienceLevel: String = ""
+    ): List<CourseRecommendation> {
+        val domain = detectRoleDomain(targetRole, (skillGaps + matchedSkills).joinToString(" "))
+        val profile = domainProfiles[domain]!!
+        val resolvedRole = targetRole.trim().ifBlank { profile.companies.first().roleTemplate }
+
+        val cleanGaps = skillGaps
+            .map { it.substringBefore("(").trim() }
+            .filter {
+                it.length in 2..40 &&
+                    !it.containsAny("absence of", "passive responsibility", "under-detailed", "missing targeted")
+            }
+            .distinctBy { it.lowercase() }
+
+        val targetGaps = (cleanGaps + profile.benchmarkSkills.filter { bench ->
+            matchedSkills.none { m -> m.equals(bench, true) }
+        }).distinctBy { it.lowercase() }.take(6)
+
+        val defaultPlatforms = listOf(
+            "Coursera",
+            "Google Skillshop",
+            "Microsoft Learn",
+            "AWS Skill Builder",
+            "edX",
+            "Udemy"
+        )
+
+        val strengthsSnippet = matchedSkills.take(2).joinToString(" & ")
+        val expNote = experienceLevel.takeIf { it.isNotBlank() }?.let { " at $it" }.orEmpty()
+
+        return targetGaps.mapIndexed { idx, rawGap ->
+            val cleanGap = rawGap.substringBefore("(").trim()
+            val gapLower = cleanGap.lowercase()
+            val seed = curatedLearningCatalog.firstOrNull { entry ->
+                entry.keywords.any { kw -> gapLower.contains(kw) || kw.contains(gapLower) }
+            }
+
+            val platform = seed?.platform ?: when {
+                cleanGap.containsAny("Google", "GCP", "BigQuery", "Android", "Ads", "Firebase") -> "Google Skillshop"
                 cleanGap.containsAny("AWS") -> "AWS Skill Builder"
                 cleanGap.containsAny("Azure", "Power BI", "C#") -> "Microsoft Learn"
-                cleanGap.containsAny("SQL", "Python", "JavaScript", "React") -> "freeCodeCamp"
-                else -> platforms[idx % platforms.size]
+                cleanGap.containsAny("SQL", "Python", "JavaScript", "React", "TypeScript") -> "freeCodeCamp"
+                cleanGap.containsAny("PyTorch", "TensorFlow", "LLM", "RAG") -> "DeepLearning.AI"
+                else -> defaultPlatforms[idx % defaultPlatforms.size]
             }
-            val encoded = try { java.net.URLEncoder.encode("$cleanGap $targetRole course", "UTF-8") } catch (_: Exception) { cleanGap }
-            val url = when (platform) {
-                "Google Skillshop" -> "https://skillshop.exceedlms.com/student/catalog/browse?search=$encoded"
-                "AWS Skill Builder" -> "https://explore.skillbuilder.aws/learn"
-                "Microsoft Learn" -> "https://learn.microsoft.com/en-us/training/browse/?terms=$encoded"
-                "freeCodeCamp" -> "https://www.freecodecamp.org/learn/"
-                "edX" -> "https://www.edx.org/search?q=$encoded"
-                "Udemy" -> "https://www.udemy.com/courses/search/?q=$encoded"
-                else -> "https://www.coursera.org/search?query=$encoded"
+
+            val courseTitle = seed?.let { "${it.courseName} — Focus: $cleanGap" }
+                ?: "Mastering $cleanGap for $resolvedRole"
+            val courseUrl = buildPlatformSearchUrl(platform, "$cleanGap $resolvedRole")
+            val certName = seed?.certificationName
+                ?: "$resolvedRole $cleanGap Verified Credential"
+            val certUrl = seed?.certificationQuery
+                ?: buildCertificationPortalUrl(platform, certName)
+
+            val gapPriority = when {
+                idx < 2 -> "Critical Gap"
+                idx < 4 -> "High Impact"
+                else -> "Career Accelerator"
             }
+
+            val whyText = if (strengthsSnippet.isNotBlank()) {
+                "Identified '$cleanGap' as a missing requirement for $resolvedRole$expNote; pairs directly with your existing strength in $strengthsSnippet."
+            } else {
+                "Closes an identified skill gap in '$cleanGap' frequently screened by ATS filters and hiring teams for $resolvedRole$expNote."
+            }
+
             CourseRecommendation(
-                courseName = "Mastering $cleanGap for $targetRole",
+                courseName = courseTitle,
                 platform = platform,
                 skillCovered = cleanGap,
-                level = if (idx == 0) "Beginner to Intermediate" else "Intermediate",
-                isFree = platform != "Udemy",
-                priceBadge = if (platform == "Udemy") "Paid / Sales" else "Free to Audit",
-                description = "Bridges your identified skill gap in $cleanGap with hands-on projects directly relevant to $targetRole roles in ${profile.displaySector}.",
-                courseUrl = url
+                level = seed?.level ?: if (idx == 0) "Intermediate" else "Intermediate to Advanced",
+                isFree = seed?.isFree ?: (platform != "Udemy"),
+                priceBadge = seed?.priceBadge ?: if (platform == "Udemy") "Paid / Deals" else "Free to Audit",
+                description = seed?.descriptionTemplate
+                    ?: "Bridges your identified skill gap in $cleanGap with hands-on projects directly relevant to $resolvedRole roles in ${profile.displaySector}.",
+                courseUrl = courseUrl,
+                recommendationType = seed?.recommendationType ?: "Certification",
+                certificationName = certName,
+                certificationUrl = certUrl,
+                estimatedDuration = seed?.estimatedDuration ?: "${4 + (idx % 3)} weeks • 5 hrs/wk",
+                gapPriority = gapPriority,
+                whyRecommended = whyText
             )
         }
     }

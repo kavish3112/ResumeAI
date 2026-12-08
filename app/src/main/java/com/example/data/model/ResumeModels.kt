@@ -38,6 +38,25 @@ data class CompanyRecommendation(
     val matchedSkills: List<String> = emptyList()
 )
 
+data class GroundingSource(
+    val title: String,
+    val uri: String,
+    val domain: String = ""
+)
+
+data class RoleSalaryComparisonItem(
+    val roleTitle: String,
+    val matchScore: Int = 80,
+    val minSalary: Int = 0,
+    val medianSalary: Int = 0,
+    val maxSalary: Int = 0,
+    val yoyTrendPercent: String = "",
+    val demandLevel: String = "High Demand",
+    val matchedSkills: List<String> = emptyList(),
+    val premiumSkillsToAdd: List<String> = emptyList(),
+    val compensationSummary: String = ""
+)
+
 data class SalaryEstimation(
     val currency: String = "USD",
     val minSalary: Int = 0,
@@ -46,7 +65,48 @@ data class SalaryEstimation(
     val demandLevel: String = "High Demand",
     val topPayingSkills: List<String> = emptyList(),
     val salaryBoostPotential: String = "",
-    val marketInsight: String = ""
+    val marketInsight: String = "",
+    val yoyTrendPercent: String = "",
+    val marketTrendDrivers: List<String> = emptyList(),
+    val percentile25Salary: Int = 0,
+    val percentile75Salary: Int = 0,
+    val dataTimestampLabel: String = "",
+    val roleBenchmarks: List<RoleSalaryComparisonItem> = emptyList(),
+    val resumeSkillFitScore: Int = 0,
+    val recommendedRolesAnalyzed: List<String> = emptyList(),
+    val webSearchQueries: List<String> = emptyList(),
+    val groundingSources: List<GroundingSource> = emptyList(),
+    val searchEntryPointHtml: String = "",
+    val modelUsed: String = "gemini-4-hydrogen"
+)
+
+sealed interface SalaryEstimatorUiState {
+    data object Idle : SalaryEstimatorUiState
+    data object Loading : SalaryEstimatorUiState
+    data class Success(
+        val estimate: SalaryEstimation,
+        val sourceBadge: String
+    ) : SalaryEstimatorUiState
+    data class Error(val message: String) : SalaryEstimatorUiState
+}
+
+data class SalaryEstimateRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val targetRole: String,
+    val experienceLevel: String,
+    val location: String,
+    val currency: String = "USD",
+    val minSalary: Int,
+    val percentile25Salary: Int = 0,
+    val medianSalary: Int,
+    val percentile75Salary: Int = 0,
+    val maxSalary: Int,
+    val demandLevel: String = "High Demand",
+    val yoyTrendPercent: String = "",
+    val sourceBadge: String = "Gemini AI Market Estimate",
+    val topPayingSkills: List<String> = emptyList(),
+    val marketInsight: String = "",
+    val timestamp: Long = System.currentTimeMillis()
 )
 
 data class OptimizedBulletPoint(
@@ -78,13 +138,19 @@ data class CareerAdviceTip(
 data class CourseRecommendation(
     val id: String = java.util.UUID.randomUUID().toString(),
     val courseName: String,
-    val platform: String, // "Coursera", "Google Skillshop", "Udemy", "freeCodeCamp", "AWS Skill Builder", "Microsoft Learn", "edX"
+    val platform: String, // "Coursera", "Google Skillshop", "DeepLearning.AI", "AWS Skill Builder", "Microsoft Learn", "freeCodeCamp", "edX", "Udemy"
     val skillCovered: String,
     val level: String = "Beginner", // "Beginner", "Intermediate", "Advanced"
     val isFree: Boolean = true,
     val priceBadge: String = "Free",
     val description: String,
-    val courseUrl: String
+    val courseUrl: String,
+    val recommendationType: String = "Hands-On Course", // "Certification", "Specialization Track", "Hands-On Course"
+    val certificationName: String = "",
+    val certificationUrl: String = "",
+    val estimatedDuration: String = "4 weeks",
+    val gapPriority: String = "High Impact", // "Critical Gap", "High Impact", "Career Accelerator"
+    val whyRecommended: String = ""
 )
 
 data class InterviewQuestion(
@@ -127,8 +193,71 @@ data class JobOpportunity(
     val matchRate: Int = 90,
     val matchReason: String,
     val keySkills: List<String> = emptyList(),
-    val applySearchQuery: String = ""
+    val applySearchQuery: String = "",
+    val experienceLevelFit: String = "",
+    val missingSkillsToBridge: List<String> = emptyList(),
+    val jobType: String = "Full-time",
+    val workplaceMode: String = ""
 )
+
+enum class WorkplaceFilter(val label: String) {
+    ALL("All Modes"),
+    REMOTE("Remote"),
+    HYBRID("Hybrid"),
+    ONSITE("On-site")
+}
+
+enum class SalaryRangeFilter(
+    val label: String,
+    val minDollars: Int?,
+    val maxDollars: Int?
+) {
+    ALL("Any Salary", null, null),
+    UP_TO_100K("Under $100k", 0, 100_000),
+    RANGE_100K_150K("$100k - $150k", 100_000, 150_000),
+    RANGE_150K_200K("$150k - $200k", 150_000, 200_000),
+    ABOVE_200K("$200k+", 200_000, null)
+}
+
+enum class JobTypeFilter(val label: String) {
+    ALL("All Types"),
+    FULL_TIME("Full-time"),
+    CONTRACT("Contract"),
+    PART_TIME("Part-time"),
+    INTERNSHIP("Internship")
+}
+
+data class JobDiscoveryFilterState(
+    val workplace: WorkplaceFilter = WorkplaceFilter.ALL,
+    val salaryRange: SalaryRangeFilter = SalaryRangeFilter.ALL,
+    val jobType: JobTypeFilter = JobTypeFilter.ALL
+) {
+    val activeFilterCount: Int
+        get() = listOf(
+            workplace != WorkplaceFilter.ALL,
+            salaryRange != SalaryRangeFilter.ALL,
+            jobType != JobTypeFilter.ALL
+        ).count { it }
+
+    val hasActiveFilters: Boolean
+        get() = activeFilterCount > 0
+
+    fun summaryTags(): List<String> = buildList {
+        if (workplace != WorkplaceFilter.ALL) add(workplace.label)
+        if (salaryRange != SalaryRangeFilter.ALL) add(salaryRange.label)
+        if (jobType != JobTypeFilter.ALL) add(jobType.label)
+    }
+}
+
+sealed interface JobDiscoveryUiState {
+    data object Idle : JobDiscoveryUiState
+    data object Loading : JobDiscoveryUiState
+    data class Success(
+        val jobs: List<JobOpportunity>,
+        val sourceLabel: String
+    ) : JobDiscoveryUiState
+    data class Error(val message: String) : JobDiscoveryUiState
+}
 
 data class ResumeAuthenticityResult(
     val verdict: String = "Authentic Resume", // "Authentic Resume", "Suspicious / Unverified", "Likely Fake / Fabricated"

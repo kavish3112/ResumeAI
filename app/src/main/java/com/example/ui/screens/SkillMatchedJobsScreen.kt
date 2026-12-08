@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -26,6 +27,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.FilterAltOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TravelExplore
@@ -40,6 +42,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -49,11 +52,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -63,8 +66,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.ApplicationStatus
 import com.example.data.model.ExternalJobPosting
+import com.example.data.model.JobDiscoveryFilterState
+import com.example.data.repository.JobFilterMatcher
 import com.example.ui.ResumeViewModel
 import com.example.ui.components.ExternalJobPostingCard
+import com.example.ui.components.JobDiscoveryFilterBar
 import com.example.ui.components.ThemeToggleButton
 import com.example.ui.theme.ScoreRose
 
@@ -75,14 +81,15 @@ fun SkillMatchedJobsScreen(
     onCompareSkillGap: (ExternalJobPosting) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val parsedResume by viewModel.parsedResumeState.collectAsState()
-    val userSkillSet by viewModel.userSkillSetForGap.collectAsState()
-    val salarySkills by viewModel.salaryEstimatorSkills.collectAsState()
-    val targetRole by viewModel.targetRoleInput.collectAsState()
-    val externalJobs by viewModel.externalJobs.collectAsState()
-    val isLoading by viewModel.isExternalJobsLoading.collectAsState()
-    val errorMsg by viewModel.externalJobsError.collectAsState()
-    val activeQuery by viewModel.jobSearchQuery.collectAsState()
+    val parsedResume by viewModel.parsedResumeState.collectAsStateWithLifecycle()
+    val userSkillSet by viewModel.userSkillSetForGap.collectAsStateWithLifecycle()
+    val salarySkills by viewModel.salaryEstimatorSkills.collectAsStateWithLifecycle()
+    val targetRole by viewModel.targetRoleInput.collectAsStateWithLifecycle()
+    val externalJobs by viewModel.externalJobs.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isExternalJobsLoading.collectAsStateWithLifecycle()
+    val errorMsg by viewModel.externalJobsError.collectAsStateWithLifecycle()
+    val activeQuery by viewModel.jobSearchQuery.collectAsStateWithLifecycle()
+    val filterState by viewModel.jobDiscoveryFilterState.collectAsStateWithLifecycle()
 
     val parsedSkills = remember(parsedResume, userSkillSet, salarySkills) {
         when {
@@ -99,9 +106,27 @@ fun SkillMatchedJobsScreen(
         }
     }
 
+    val roleOptions = remember(targetRole, parsedResume) {
+        buildList {
+            if (targetRole.isNotBlank()) add(targetRole.trim())
+            parsedResume?.targetRole?.takeIf { it.isNotBlank() }?.let { add(it.trim()) }
+            addAll(
+                listOf(
+                    "Android Engineer",
+                    "Full Stack Engineer",
+                    "AI / ML Engineer",
+                    "Product Manager",
+                    "Growth Marketing",
+                    "Data Analyst",
+                    "DevOps / SRE"
+                )
+            )
+        }.distinctBy { it.lowercase() }.take(7)
+    }
+
     val skillsKey = remember(parsedSkills) { parsedSkills.joinToString("|") }
-    LaunchedEffect(skillsKey) {
-        if (externalJobs.isEmpty() || parsedResume != null) {
+    LaunchedEffect(defaultRoleQuery, skillsKey) {
+        if ((externalJobs.isEmpty() || !activeQuery.equals(defaultRoleQuery, ignoreCase = true)) && !isLoading) {
             viewModel.searchExternalJobs(defaultRoleQuery, parsedSkills)
         }
     }
@@ -112,6 +137,14 @@ fun SkillMatchedJobsScreen(
         jobs = externalJobs,
         isLoading = isLoading,
         errorMessage = errorMsg,
+        roleOptions = roleOptions,
+        filterState = filterState,
+        onFilterChange = { viewModel.updateJobDiscoveryFilter(it) },
+        onResetFilters = { viewModel.resetJobDiscoveryFilters() },
+        onSelectRole = { role ->
+            viewModel.updateTargetRole(role)
+            viewModel.searchExternalJobs(role, parsedSkills)
+        },
         onSearchBySkills = { query, skills ->
             viewModel.searchExternalJobs(query, skills)
         },
@@ -156,23 +189,30 @@ fun SkillMatchedJobsContent(
     onApplyJob: (ExternalJobPosting) -> Unit,
     onCompareGap: (ExternalJobPosting) -> Unit,
     onTrackJob: (ExternalJobPosting) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    roleOptions: List<String> = emptyList(),
+    onSelectRole: ((String) -> Unit)? = null,
+    filterState: JobDiscoveryFilterState? = null,
+    onFilterChange: ((JobDiscoveryFilterState) -> Unit)? = null,
+    onResetFilters: (() -> Unit)? = null
 ) {
     var searchInput by remember(initialQuery) { mutableStateOf(initialQuery) }
     var selectedSkillFilter by remember { mutableStateOf<String?>(null) }
+    var localFilterState by remember { mutableStateOf(JobDiscoveryFilterState()) }
+    val activeFilter = filterState ?: localFilterState
 
-    val displayedJobs = remember(jobs, selectedSkillFilter) {
+    val displayedJobs = remember(jobs, selectedSkillFilter, activeFilter) {
+        val filterMatched = JobFilterMatcher.filterExternalJobs(jobs, activeFilter)
         val activeSkill = selectedSkillFilter
         if (activeSkill.isNullOrBlank()) {
-            jobs
+            filterMatched
         } else {
-            val filtered = jobs.filter { job ->
+            filterMatched.filter { job ->
                 job.matchedSkills.any { it.contains(activeSkill, ignoreCase = true) } ||
                     job.requiredSkills.any { it.contains(activeSkill, ignoreCase = true) } ||
                     job.title.contains(activeSkill, ignoreCase = true) ||
                     job.descriptionSnippet.contains(activeSkill, ignoreCase = true)
             }
-            filtered.ifEmpty { jobs }
         }
     }
 
@@ -313,6 +353,38 @@ fun SkillMatchedJobsContent(
                                 }
                             }
 
+                            if (roleOptions.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "Target Job Role:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    roleOptions.forEachIndexed { idx, role ->
+                                        FilterChip(
+                                            selected = searchInput.equals(role, ignoreCase = true),
+                                            onClick = {
+                                                selectedSkillFilter = null
+                                                searchInput = role
+                                                if (onSelectRole != null) {
+                                                    onSelectRole(role)
+                                                } else {
+                                                    onSearchBySkills(role, parsedSkills)
+                                                }
+                                            },
+                                            label = { Text(role, fontSize = 11.sp) },
+                                            modifier = Modifier.testTag("skill_jobs_role_chip_$idx")
+                                        )
+                                    }
+                                }
+                            }
+
                             if (parsedSkills.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 Text(
@@ -353,6 +425,32 @@ fun SkillMatchedJobsContent(
                             }
                         }
                     }
+                }
+
+                item(key = "filter_bar") {
+                    JobDiscoveryFilterBar(
+                        filterState = activeFilter,
+                        totalCount = jobs.size,
+                        filteredCount = displayedJobs.size,
+                        onFilterChange = { updated ->
+                            if (onFilterChange != null) {
+                                onFilterChange(updated)
+                            } else {
+                                localFilterState = updated
+                            }
+                        },
+                        onResetFilters = {
+                            selectedSkillFilter = null
+                            if (onResetFilters != null) {
+                                onResetFilters()
+                            } else {
+                                localFilterState = JobDiscoveryFilterState()
+                            }
+                        },
+                        onApplyWithAi = {
+                            onSearchBySkills(searchInput, parsedSkills)
+                        }
+                    )
                 }
 
                 if (!errorMessage.isNullOrBlank()) {
@@ -406,6 +504,59 @@ fun SkillMatchedJobsContent(
                             }
                         }
                     }
+                } else if (displayedJobs.isEmpty() && jobs.isNotEmpty()) {
+                    item(key = "filtered_empty_state") {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("skill_jobs_filtered_empty"),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FilterAltOff,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "No postings match your active filters",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "${jobs.size} job(s) matched your skills before filtering by work mode, salary range, or job type.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        selectedSkillFilter = null
+                                        if (onResetFilters != null) {
+                                            onResetFilters()
+                                        } else {
+                                            localFilterState = JobDiscoveryFilterState()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("skill_jobs_reset_filters_button"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Reset Filters", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
                 } else if (displayedJobs.isEmpty()) {
                     item(key = "empty_state") {
                         Card(
@@ -445,7 +596,11 @@ fun SkillMatchedJobsContent(
                 } else {
                     item(key = "results_count") {
                         Text(
-                            text = "Showing ${displayedJobs.size} postings matched to your resume skills",
+                            text = if (activeFilter.hasActiveFilters) {
+                                "Showing ${displayedJobs.size} of ${jobs.size} postings (${activeFilter.summaryTags().joinToString(" • ")})"
+                            } else {
+                                "Showing ${displayedJobs.size} postings matched to your resume skills"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

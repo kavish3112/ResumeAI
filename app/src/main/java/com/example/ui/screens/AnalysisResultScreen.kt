@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.BusinessCenter
 import androidx.compose.material.icons.filled.CompareArrows
@@ -57,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -113,7 +115,11 @@ fun AnalysisResultScreen(
     onViewHistory: () -> Unit = {},
     onOpenLinkedInSync: () -> Unit = {},
     onOpenSkillBenchmark: () -> Unit = {},
-    onOpenRecommendedSkills: () -> Unit = {}
+    onOpenRecommendedSkills: () -> Unit = {},
+    onOpenSkillVisualization: () -> Unit = {},
+    onOpenMatchedJobs: () -> Unit = {},
+    onOpenScoreDashboard: () -> Unit = {},
+    onOpenSalaryDashboard: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activeTab by viewModel.activeDetailTab.collectAsState()
@@ -125,9 +131,14 @@ fun AnalysisResultScreen(
 
     val recommendedCourses by viewModel.recommendedCourses.collectAsState()
     val isCoursesLoading by viewModel.isCoursesLoading.collectAsState()
-    val discoveredJobs by viewModel.discoveredJobs.collectAsState()
-    val isJobsLoading by viewModel.isJobsLoading.collectAsState()
-    val parsedResume by viewModel.parsedResumeState.collectAsState()
+    val discoveredJobs by viewModel.discoveredJobs.collectAsStateWithLifecycle()
+    val isJobsLoading by viewModel.isJobsLoading.collectAsStateWithLifecycle()
+    val jobDiscoveryError by viewModel.jobDiscoveryError.collectAsStateWithLifecycle()
+    val jobDiscoverySourceBadge by viewModel.jobDiscoverySourceBadge.collectAsStateWithLifecycle()
+    val jobDiscoveryFilterState by viewModel.jobDiscoveryFilterState.collectAsStateWithLifecycle()
+    val userSkillSetForGap by viewModel.userSkillSetForGap.collectAsStateWithLifecycle()
+    val experienceLevelInput by viewModel.experienceLevelInput.collectAsStateWithLifecycle()
+    val parsedResume by viewModel.parsedResumeState.collectAsStateWithLifecycle()
     val externalJobs by viewModel.externalJobs.collectAsState()
     val exportOptions by viewModel.exportOptions.collectAsState()
     val resumeVersions by viewModel.resumeVersions.collectAsState()
@@ -207,6 +218,16 @@ fun AnalysisResultScreen(
             },
             actions = {
                 ThemeToggleButton()
+                IconButton(
+                    onClick = onOpenScoreDashboard,
+                    modifier = Modifier.testTag("top_bar_score_dashboard_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BarChart,
+                        contentDescription = "Open Score & Skills Visual Dashboard",
+                        tint = ScoreGreen
+                    )
+                }
                 IconButton(
                     onClick = { onStartMockInterview(result.rawResumeText, result.targetRole) },
                     modifier = Modifier.testTag("top_bar_mock_interview_button")
@@ -371,6 +392,27 @@ fun AnalysisResultScreen(
                             scoreExplanation = result.scoreExplanation,
                             breakdown = result.scoreBreakdown
                         )
+                    }
+
+                    item {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = onOpenScoreDashboard,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("open_score_dashboard_cta")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.BarChart,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Open Interactive Score & Strengths/Weaknesses Dashboard",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
 
                     item {
@@ -585,7 +627,8 @@ fun AnalysisResultScreen(
                     // Salary & Market Tab featuring SalaryEstimator + Negotiation Coach
                     item {
                         SalaryEstimator(
-                            viewModel = viewModel
+                            viewModel = viewModel,
+                            onOpenFullDashboard = onOpenSalaryDashboard
                         )
                     }
                     item {
@@ -598,12 +641,13 @@ fun AnalysisResultScreen(
                 }
 
                 5 -> {
-                    // Skill Gap Analysis & Bridge Online Courses
+                    // Skill Gap Analysis & Bridge Online Courses + Certifications
                     item {
                         SkillGapAnalysis(
                             viewModel = viewModel,
                             onOpenBenchmarkScreen = onOpenSkillBenchmark,
-                            onOpenRecommendedSkillsScreen = onOpenRecommendedSkills
+                            onOpenRecommendedSkillsScreen = onOpenRecommendedSkills,
+                            onOpenVisualizationScreen = onOpenSkillVisualization
                         )
                     }
                 }
@@ -613,24 +657,60 @@ fun AnalysisResultScreen(
                     item {
                         JobSearch(
                             viewModel = viewModel,
-                            onCompareSkillGap = { viewModel.setDetailTab(5) }
+                            onCompareSkillGap = { viewModel.setDetailTab(5) },
+                            onOpenLazyJobsScreen = onOpenMatchedJobs
                         )
                     }
-                    if (discoveredJobs.isNotEmpty()) {
-                        item {
-                            JobDiscoverySection(
-                                jobs = discoveredJobs,
-                                onTrackJob = { job ->
-                                    viewModel.trackJobPosting(
-                                        jobTitle = job.jobTitle,
-                                        companyName = job.companyName,
-                                        location = job.location,
-                                        salaryRange = job.salaryEstimate,
-                                        status = ApplicationStatus.APPLIED
-                                    )
-                                }
-                            )
+                    item {
+                        val activeResumeText = result.rawResumeText
+                        val activeSkills = remember(userSkillSetForGap, parsedResume, activeResumeText) {
+                            (parsedResume?.technicalSkills.orEmpty() + userSkillSetForGap + result.optimizedTemplate.coreCompetencies)
+                                .map { it.trim() }
+                                .filter { it.isNotBlank() }
+                                .distinctBy { it.lowercase() }
                         }
+                        val activeExperienceLevel = remember(experienceLevelInput, parsedResume) {
+                            parsedResume?.yearsOfExperience?.takeIf {
+                                it.isNotBlank() && experienceLevelInput == "Mid-Senior Level"
+                            } ?: experienceLevelInput.ifBlank { "Mid-Senior Level" }
+                        }
+                        JobDiscoverySection(
+                            jobs = discoveredJobs,
+                            onTrackJob = { job ->
+                                viewModel.trackJobPosting(
+                                    jobTitle = job.jobTitle,
+                                    companyName = job.companyName,
+                                    location = job.location,
+                                    salaryRange = job.salaryEstimate,
+                                    status = ApplicationStatus.APPLIED
+                                )
+                            },
+                            experienceLevel = activeExperienceLevel,
+                            candidateSkills = activeSkills,
+                            sourceBadge = jobDiscoverySourceBadge,
+                            isLoading = isJobsLoading,
+                            errorMessage = jobDiscoveryError,
+                            filterState = jobDiscoveryFilterState,
+                            onFilterChange = { viewModel.updateJobDiscoveryFilter(it) },
+                            onResetFilters = { viewModel.resetJobDiscoveryFilters() },
+                            showFilterBar = false,
+                            onRefreshWithGemini = {
+                                viewModel.loadJobOpportunities(
+                                    resumeText = activeResumeText,
+                                    targetRole = result.targetRole,
+                                    resumeSkills = activeSkills,
+                                    experienceLevel = activeExperienceLevel
+                                )
+                            },
+                            onLoadOfflineFallback = {
+                                viewModel.loadOfflineJobOpportunitiesFallback(
+                                    resumeText = activeResumeText,
+                                    targetRole = result.targetRole,
+                                    resumeSkills = activeSkills,
+                                    experienceLevel = activeExperienceLevel
+                                )
+                            }
+                        )
                     }
                 }
 

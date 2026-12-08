@@ -105,4 +105,17 @@ interface ResumeDao {
 
     @Query("DELETE FROM pending_sync_items WHERE id = :id")
     suspend fun deletePendingSyncItem(id: String)
+
+    // Historical Salary Estimates
+    @Query("SELECT * FROM salary_estimates ORDER BY timestamp DESC")
+    fun getAllSalaryEstimates(): Flow<List<SalaryEstimateEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSalaryEstimate(entity: SalaryEstimateEntity)
+
+    @Query("DELETE FROM salary_estimates WHERE id = :id")
+    suspend fun deleteSalaryEstimate(id: String)
+
+    @Query("DELETE FROM salary_estimates")
+    suspend fun clearSalaryEstimates()
 }

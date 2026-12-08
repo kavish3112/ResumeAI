@@ -1,7 +1,5 @@
 package com.example.ui.components
 
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import android.graphics.Paint
 import androidx.compose.foundation.Canvas
@@ -15,20 +13,22 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,7 +80,8 @@ fun SkillGapAnalysis(
     viewModel: ResumeViewModel,
     modifier: Modifier = Modifier,
     onOpenBenchmarkScreen: (() -> Unit)? = null,
-    onOpenRecommendedSkillsScreen: (() -> Unit)? = null
+    onOpenRecommendedSkillsScreen: (() -> Unit)? = null,
+    onOpenVisualizationScreen: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val selectedJobTitle by viewModel.selectedGapJobTitle.collectAsState()
@@ -92,6 +93,10 @@ fun SkillGapAnalysis(
     val externalJobs by viewModel.externalJobs.collectAsState()
     val recommendedCourses by viewModel.recommendedCourses.collectAsState()
     val isCoursesLoading by viewModel.isCoursesLoading.collectAsState()
+    val courseSource by viewModel.courseRecommendationSource.collectAsState()
+    val courseError by viewModel.courseRecommendationError.collectAsState()
+    val savedCourseIds by viewModel.savedCourseIds.collectAsState()
+    val completedCourseSkills by viewModel.completedCourseSkills.collectAsState()
     val learningRoadmap by viewModel.learningRoadmap.collectAsState()
     val isRoadmapLoading by viewModel.isRoadmapLoading.collectAsState()
     val parsedResume by viewModel.parsedResumeState.collectAsState()
@@ -151,7 +156,7 @@ fun SkillGapAnalysis(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CompareArrows,
+                                imageVector = Icons.AutoMirrored.Filled.CompareArrows,
                                 contentDescription = "Skill Gap Analysis",
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(22.dp)
@@ -234,18 +239,67 @@ fun SkillGapAnalysis(
                     }
                 }
 
-                if (onOpenBenchmarkScreen != null) {
+                if (onOpenVisualizationScreen != null) {
                     Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onOpenVisualizationScreen,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("open_skill_visualization_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Radar,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Open Skill Gap Data Visualizer", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (onOpenBenchmarkScreen != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = onOpenBenchmarkScreen,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("open_skill_benchmark_screen_button"),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("Open Full Progress Bar Comparison Screen", fontWeight = FontWeight.Bold)
                     }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        viewModel.syncSkillGapsAndCoursesFromResume(
+                            resumeText = resumeText,
+                            targetRole = selectedJobTitle
+                        )
+                        Toast.makeText(
+                            context,
+                            "Scanning resume gaps & matching bridge courses for $selectedJobTitle",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    enabled = !isCoursesLoading,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("identify_resume_gaps_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.School,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Scan Resume Gaps & Suggest Courses", fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -389,54 +443,23 @@ fun SkillGapAnalysis(
             onOpenFullScreen = onOpenRecommendedSkillsScreen
         )
 
-        // Targeted Course Recommendations to Bridge Missing Skills
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(imageVector = Icons.Default.School, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Courses to Bridge Your Skill Gaps",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+        // Personalized Course & Certification Engine bridging Missing Skills
+        CourseRecommendationsSection(
+            courses = recommendedCourses,
+            targetRole = selectedJobTitle,
+            missingSkills = missingSkills,
+            isLoading = isCoursesLoading,
+            sourceLabel = courseSource,
+            errorMessage = courseError,
+            savedCourseIds = savedCourseIds,
+            completedSkills = completedCourseSkills,
+            onRefresh = { viewModel.loadCoursesForGaps(selectedJobTitle, missingSkills) },
+            onToggleSave = { course -> viewModel.toggleSaveCourse(course.id) },
+            onMarkSkillCovered = { course ->
+                viewModel.completeCourseAndApplySkill(course)
+                Toast.makeText(context, "Added ${course.skillCovered} to your skill profile!", Toast.LENGTH_SHORT).show()
             }
-            if (isCoursesLoading) {
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            }
-        }
-
-        if (recommendedCourses.isNotEmpty()) {
-            recommendedCourses.forEachIndexed { idx, course ->
-                CourseCard(
-                    index = idx + 1,
-                    course = course,
-                    onOpen = {
-                        try {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(course.courseUrl)))
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "Opening ${course.courseName}", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                )
-            }
-        } else if (!isCoursesLoading) {
-            OutlinedButton(
-                onClick = { viewModel.loadCoursesForGaps(selectedJobTitle, missingSkills) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("load_gap_courses_button"),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Icon(imageVector = Icons.Default.School, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Suggest Online Courses for Missing Skills", fontWeight = FontWeight.Bold)
-            }
-        }
+        )
 
         // Phased Learning Roadmap Timeline Card
         LearningRoadmapCard(

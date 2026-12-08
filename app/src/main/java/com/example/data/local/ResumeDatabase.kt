@@ -17,9 +17,10 @@ import androidx.room.TypeConverters
         JobApplicationEntity::class,
         InterviewSessionEntity::class,
         CareerMilestoneEntity::class,
-        PendingSyncEntity::class
+        PendingSyncEntity::class,
+        SalaryEstimateEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 @TypeConverters(ResumeTypeConverters::class)
